@@ -2020,10 +2020,30 @@ async def unverified(interaction: discord.Interaction):
         await interaction.followup.send("\u2705 There are currently no unverified members.")
         return
 
-    max_listed = 50  # Far above the usual ~10; keeps the message under Discord's 2,000-character limit.
-    lines = [f"- {m.display_name}" for m in members[:max_listed]]
+    max_listed = 50  # Far above the usual ~10. With the join dates, a long list can be too much for one Discord
+    # message (2,000-character limit), so it is split into extra messages -- see below.
+    # Each name is followed by when that person joined the server: exactly the date /limited shows (its helper,
+    # _limited_joined, is defined further down this file, in the /limited section).
+    lines = [f"- {m.display_name} — Joined: {_limited_joined(m)}" for m in members[:max_listed]]
     if len(members) > max_listed:
         lines.append(f"...and {len(members) - max_listed} more.")
+
+    # Discord allows at most 2,000 characters in a message. A normal-sized list is still ONE message, exactly
+    # as before; only a list too long for that is cut into parts: the first part is sent below with the
+    # heading, and the rest follow as extra messages at the end. 150 characters are kept free for the heading
+    # (it uses about 30, so there is plenty to spare). Characters are counted generously (an emoji or fancy
+    # letter counts as 2) so a name full of them can't push a message over the limit. This is the same
+    # splitting /limited uses.
+    parts: List[List[str]] = [[]]
+    used = 150
+    for line in lines:
+        cost = len(line) + sum(ord(ch) > 0xFFFF for ch in line) + 1  # +1 for the line break
+        if used + cost > 2000:
+            parts.append([])
+            used = 0
+        parts[-1].append(line)
+        used += cost
+    lines = parts[0]
 
     log.info(
         "Listed %d unverified member(s) in guild %s -- requested by %s.",
@@ -2039,6 +2059,10 @@ async def unverified(interaction: discord.Interaction):
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
+    # The rest of a long list, if there is any (for a normal-sized list this does nothing).
+    for part in parts[1:]:
+        await interaction.followup.send("\n".join(part), allowed_mentions=discord.AllowedMentions.none())
+
 
 # --------------------------------------------------------------------------
 # /limited
@@ -2052,6 +2076,46 @@ async def unverified(interaction: discord.Interaction):
 
 # Said in the refusal outside the Officers channels, and shown in italics under the heading of the list.
 _LIMITED_OFFICERS_ONLY = "This command can only be used in Officers channels."
+
+# The three-month rule: someone with the Limited Access role who has been in the server for this many months or
+# more is due full access. Their line in the list gets the mark below after the date, and a short note at the
+# bottom of every list explains it. To change the number of months, the emoji or the wording of the note, edit
+# these three lines (the note picks up the other two by itself).
+_LIMITED_FULL_ACCESS_MONTHS = 3
+_LIMITED_FULL_ACCESS_MARK = "❗️"  # the red exclamation mark emoji
+_LIMITED_FULL_ACCESS_NOTE = (
+    f"*{_LIMITED_FULL_ACCESS_MARK} = {_LIMITED_FULL_ACCESS_MONTHS}+ months in the server — due for full access.*"
+)
+
+
+# The date shown after each name in the list: when that person joined the server. It is a Discord date
+# (<t:...:D>), which Discord draws on each reader's own screen with the month spelled out -- "16 November 2026"
+# or "November 16, 2026", depending on their Discord language -- so Americans and Europeans can't misread it.
+# joined_at is already the member's most recent join if they have left and come back.
+def _limited_joined(member: discord.Member) -> str:
+    joined = member.joined_at
+    if joined is None:  # Discord didn't give a join date for this member
+        return "unknown"
+    return f"<t:{int(joined.timestamp())}:D>"
+
+
+# The mark after the date: nothing for most people, and " ❗" (a space, then the mark) for someone who has been in
+# the server for _LIMITED_FULL_ACCESS_MONTHS calendar months or more. It is worked out from the date they joined
+# and today's date, both in UTC, so the time of day doesn't matter: joined on 25 August means marked from 25
+# November. Someone who joined on the 31st reaches the three months on the last day of a shorter month
+# (30 November). No join date, no mark.
+def _limited_mark(member: discord.Member, now: datetime) -> str:
+    joined = member.joined_at
+    if joined is None:
+        return ""
+    joined = joined.astimezone(timezone.utc)
+    months = (now.year - joined.year) * 12 + now.month - joined.month  # calendar months between the two dates
+    if months == _LIMITED_FULL_ACCESS_MONTHS:
+        # The right month: it counts once the day of the month has come round, or today is the last day of the month.
+        due = now.day >= joined.day or (now + timedelta(days=1)).day == 1
+    else:
+        due = months > _LIMITED_FULL_ACCESS_MONTHS
+    return f" {_LIMITED_FULL_ACCESS_MARK}" if due else ""
 
 
 @bot.tree.command(
@@ -2095,11 +2159,35 @@ async def limited(interaction: discord.Interaction):
         await interaction.followup.send("✅ There are currently no Limited Access members.")
         return
 
-    max_listed = 50  # Same cap as /unverified. Fifty 32-character names plus the two heading lines still
-    # fit under Discord's 2,000-character limit.
-    lines = [f"- {m.display_name}" for m in members[:max_listed]]
+    # One reading of the clock for the whole list, so everyone is judged against the same moment (see _limited_mark).
+    now = datetime.now(timezone.utc)
+
+    max_listed = 50  # Same cap as /unverified. With the join dates, fifty names can be too much for one Discord
+    # message (2,000-character limit), so a long list is split into extra messages -- see below.
+    lines = [f"- {m.display_name} — Joined: {_limited_joined(m)}{_limited_mark(m, now)}" for m in members[:max_listed]]
     if len(members) > max_listed:
         lines.append(f"...and {len(members) - max_listed} more.")
+
+    # The note under the list, explaining the mark. It is always there, even when nobody has the mark, after a blank
+    # line so it stands apart from the names. It is one more "line" for the splitting below, so a very long list
+    # carries it to the end of its last message.
+    lines.append("\n" + _LIMITED_FULL_ACCESS_NOTE)
+
+    # Discord allows at most 2,000 characters in a message. A normal-sized list is still ONE message, exactly
+    # as before; only a list too long for that is cut into parts: the first part is sent below with the
+    # heading, and the rest follow as extra messages at the end. 150 characters are kept free for the two
+    # heading lines (they use about 110). Characters are counted generously (an emoji or fancy letter counts
+    # as 2) so a name full of them can't push a message over the limit.
+    parts: List[List[str]] = [[]]
+    used = 150
+    for line in lines:
+        cost = len(line) + sum(ord(ch) > 0xFFFF for ch in line) + 1  # +1 for the line break
+        if used + cost > 2000:
+            parts.append([])
+            used = 0
+        parts[-1].append(line)
+        used += cost
+    lines = parts[0]
 
     log.info(
         "Listed %d Limited Access member(s) in guild %s -- requested by %s.",
@@ -2113,6 +2201,10 @@ async def limited(interaction: discord.Interaction):
         f"*{_LIMITED_OFFICERS_ONLY}*\n" + "\n".join(lines),
         allowed_mentions=discord.AllowedMentions.none(),
     )
+
+    # The rest of a long list, if there is any (for a normal-sized list this does nothing).
+    for part in parts[1:]:
+        await interaction.followup.send("\n".join(part), allowed_mentions=discord.AllowedMentions.none())
 
 
 # --------------------------------------------------------------------------
