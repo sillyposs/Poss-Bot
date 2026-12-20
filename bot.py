@@ -2241,6 +2241,7 @@ async def commands_help(interaction: discord.Interaction):
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
+    await _remind_commands_followup(interaction)
 
 
 # --------------------------------------------------------------------------
@@ -10308,6 +10309,784 @@ async def announce_command(interaction: discord.Interaction):
     view = _AnnounceView(guild, interaction.user)
     view.latest = interaction
     await interaction.response.send_message(ephemeral=True, **view.frame())
+
+
+# --------------------------------------------------------------------------
+# /remind and /blacklist  (voice reminders)
+#
+# /remind <time> <reminder>   Someone who is in a voice channel says how long to wait (1 minute to 5 hours) and what
+#                             to be reminded about (at most 100 characters). When the time is up, the bot joins the
+#                             voice channel that person is in, says "<name> asked to be reminded to <reminder>" out
+#                             loud, and leaves. The voice is made by Azure Text-to-Speech.
+# /blacklist [user]           Needs Mute Members. Blocks a person from /remind (or unblocks them if they were already
+#                             blocked) and cancels their waiting reminders. With nobody picked it lists who is blocked.
+#
+# Settings (environment variables on the host):
+#   AZURE_SPEECH_KEY     the key from the Azure Speech resource. Without it /remind says it isn't set up.
+#   AZURE_SPEECH_REGION  the resource's region, for example eastus.
+#   AZURE_SPEECH_VOICE   optional; defaults to en-US-AmandaMultilingualNeural.
+#   REMIND_STATE_PATH    optional; where the waiting reminders and the blacklist are saved.
+#
+# Waiting reminders are saved to a file, so they survive a restart. One that is more than 5 minutes late (the bot was
+# off) is not spoken; its owner gets a DM instead. If the bot can't speak (a missing voice library, Azure not
+# answering, no permission) or the person has left voice, the reminder arrives as text instead.
+# --------------------------------------------------------------------------
+
+REMIND_MIN_SECONDS = 60
+REMIND_MAX_SECONDS = 5 * 60 * 60
+REMIND_MAX_CHARS = 100
+REMIND_MAX_PENDING = 3  # waiting reminders one person can have in one server
+REMIND_COOLDOWN = 30  # seconds between one person's /remind uses
+REMIND_GRACE = 300  # a reminder this many seconds late is dropped, not spoken
+REMIND_POLL = 5  # how often the timer looks for reminders that are due
+REMIND_DEFAULT_VOICE = "en-US-AmandaMultilingualNeural"
+_REMIND_AZURE_TIMEOUT = 15
+_REMIND_AZURE_TOTAL_TIMEOUT = 25
+_REMIND_AZURE_MAX_BYTES = 6 * 1024 * 1024
+_REMIND_PCM_FRAME = 3840  # discord.py's PCMAudio wants whole 20 ms frames (48 kHz, 16-bit, stereo)
+
+REMIND_STATE_FILE = Path(
+    os.environ.get("REMIND_STATE_PATH")
+    or (Path("/data/remind_state.json") if Path("/data").is_dir() else Path(__file__).parent / "remind_state.json")
+)
+
+
+def _remind_valid_record(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    for key in ("guild_id", "user_id"):
+        if not isinstance(value.get(key), int) or isinstance(value.get(key), bool):
+            return False
+    for key in ("due", "created"):
+        if not isinstance(value.get(key), (int, float)) or isinstance(value.get(key), bool):
+            return False
+    return isinstance(value.get("id"), str) and bool(value["id"]) and isinstance(value.get("text"), str) and bool(value["text"])
+
+
+class RemindStore:
+    """Loads and saves remind_state.json: the reminders that are waiting, and for each server the people blocked from
+    /remind. Knows nothing about Discord.
+
+    A reminder looks like {"id": "a1b2c3d4", "guild_id": 1, "user_id": 2, "text": "...", "due": 1766230000.0, "created": ...}
+    (times are seconds since 1970). The blacklist is {"<guild id>": [user ids]}.
+    """
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._lock: Optional[asyncio.Lock] = None  # created on first use, inside the running event loop
+        self._unsafe = False  # True if an unreadable file could not be moved aside
+        self.reminders: List[dict] = []
+        self.blacklist: Dict[str, List[int]] = {}
+        self.reminders, self.blacklist = self._load()
+
+    def _guard(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    def _set_aside(self, label: str) -> Optional[Path]:
+        """Keep the broken file under another name so nothing recoverable is lost."""
+        stamp = _utcnow().strftime("%Y%m%dT%H%M%SZ")
+        target = self._path.with_name(f"{self._path.name}.{label}-{stamp}")
+        try:
+            os.replace(self._path, target)
+            return target
+        except OSError:
+            log.exception("Could not set aside %s", self._path)
+            return None
+
+    def _load(self) -> Tuple[List[dict], Dict[str, List[int]]]:
+        try:
+            text = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return [], {}  # first run
+        except OSError as exc:
+            log.error("/remind state file %s is unreadable (%s); /remind can't save anything until it is fixed.", self._path, exc)
+            self._unsafe = True  # refuse to write, so the damaged file can't be overwritten
+            return [], {}
+        try:
+            raw = json.loads(text)
+            raw_reminders, raw_blacklist = raw["reminders"], raw["blacklist"]
+            if not isinstance(raw_reminders, list) or not isinstance(raw_blacklist, dict):
+                raise ValueError("'reminders' is not a list or 'blacklist' is not an object")
+        except (ValueError, KeyError, TypeError) as exc:
+            saved = self._set_aside("corrupt")
+            log.error(
+                "/remind state file %s is malformed (%s)%s. Starting with nothing saved.",
+                self._path, exc, f"; it was kept as {saved.name}" if saved else "",
+            )
+            return [], {}
+        reminders = [item for item in raw_reminders if _remind_valid_record(item)]
+        if len(reminders) != len(raw_reminders):
+            log.warning("/remind: skipped %d invalid reminder(s) in %s", len(raw_reminders) - len(reminders), self._path)
+        blacklist: Dict[str, List[int]] = {}
+        for key, ids in raw_blacklist.items():
+            if isinstance(key, str) and key.isdigit() and isinstance(ids, list):
+                clean = [i for i in ids if isinstance(i, int) and not isinstance(i, bool)]
+                if clean:
+                    blacklist[key] = clean
+        return reminders, blacklist
+
+    def _write(self, reminders: List[dict], blacklist: Dict[str, List[int]]) -> None:
+        """Save everything all-or-nothing, then start using it. Raises OSError if that fails (and nothing changes)."""
+        if self._unsafe:
+            raise OSError("the /remind state file is unreadable and was not moved aside, so I won't overwrite it")
+        text = json.dumps({"version": 1, "reminders": reminders, "blacklist": blacklist}, indent=2, sort_keys=True)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self._path.with_name(self._path.name + ".tmp")
+        with open(temp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, self._path)  # all-or-nothing swap
+        self.reminders, self.blacklist = reminders, blacklist
+
+    # --- reading (no waiting needed) ---------------------------------------------------------------------------
+    def get(self, reminder_id: str) -> Optional[dict]:
+        return next((item for item in self.reminders if item["id"] == reminder_id), None)
+
+    def pending_for(self, guild_id: int, user_id: int) -> List[dict]:
+        return [item for item in self.reminders if item["guild_id"] == guild_id and item["user_id"] == user_id]
+
+    def is_blocked(self, guild_id: int, user_id: int) -> bool:
+        return user_id in self.blacklist.get(str(guild_id), [])
+
+    def blocked_ids(self, guild_id: int) -> List[int]:
+        return list(self.blacklist.get(str(guild_id), []))
+
+    # --- changing (each one saves, and raises OSError if it can't) -----------------------------------------------
+    async def add_checked(self, record: dict, limit: int) -> str:
+        """Add a reminder unless its owner is blocked ("blocked") or already has `limit` waiting ("full"). Else "ok"."""
+        async with self._guard():
+            if self.is_blocked(record["guild_id"], record["user_id"]):
+                return "blocked"
+            if len(self.pending_for(record["guild_id"], record["user_id"])) >= limit:
+                return "full"
+            self._write(self.reminders + [record], self.blacklist)
+            return "ok"
+
+    async def claim(self, reminder_id: str) -> Optional[dict]:
+        """Take a reminder out of the waiting list (so it can only ever be spoken once) and return it."""
+        async with self._guard():
+            record = self.get(reminder_id)
+            if record is None:
+                return None
+            remaining = [item for item in self.reminders if item["id"] != reminder_id]
+            try:
+                self._write(remaining, self.blacklist)
+            except OSError:
+                log.exception("/remind: could not save the removal of reminder %s; it won't repeat until the next restart", reminder_id)
+                self.reminders = remaining
+            return record
+
+    async def toggle_block(self, guild_id: int, user_id: int) -> Tuple[bool, int]:
+        """Block the person if they weren't blocked, unblock them if they were. Blocking also cancels their waiting
+        reminders in that server. Returns (now blocked, how many reminders were cancelled)."""
+        async with self._guard():
+            key = str(guild_id)
+            blocked = list(self.blacklist.get(key, []))
+            blacklist = {name: list(ids) for name, ids in self.blacklist.items()}
+            if user_id in blocked:
+                blocked.remove(user_id)
+                now_blocked, reminders, cancelled = False, self.reminders, 0
+            else:
+                blocked.append(user_id)
+                now_blocked = True
+                reminders = [i for i in self.reminders if not (i["guild_id"] == guild_id and i["user_id"] == user_id)]
+                cancelled = len(self.reminders) - len(reminders)
+            if blocked:
+                blacklist[key] = blocked
+            else:
+                blacklist.pop(key, None)
+            self._write(reminders, blacklist)
+            return now_blocked, cancelled
+
+
+_remind_store = RemindStore(REMIND_STATE_FILE)
+_remind_cooldown: Dict[Tuple[int, int], float] = {}  # (server, person) -> time.monotonic() of their last /remind
+_remind_inflight: Set[str] = set()  # reminders being delivered right now
+_remind_tasks: Set["asyncio.Task[None]"] = set()  # keeps the delivery tasks from being garbage-collected
+_remind_locks: Dict[int, asyncio.Lock] = {}  # one per server: the bot is in only one voice channel there at a time
+_remind_loop_task: Optional["asyncio.Task[None]"] = None
+
+
+# --- reading the time and cleaning the text --------------------------------------------------------------------
+_REMIND_UNIT_WORDS = (
+    (re.compile(r"hours?|hrs?"), "h"),
+    (re.compile(r"minutes?|mins?"), "m"),
+    (re.compile(r"seconds?|secs?"), "s"),
+)
+_REMIND_TIME_RE = re.compile(r"(?:([0-9]{1,6})h)?(?:([0-9]{1,6})m)?(?:([0-9]{1,6})s)?")
+
+
+def _remind_parse_time(text: str) -> Optional[int]:
+    """Seconds for 5m, 90m, 2h, 1h30m, 30s, "1 hour 30 minutes" ... A bare number means minutes. None if unreadable."""
+    cleaned = "".join(text.lower().split())
+    if re.fullmatch(r"[0-9]{1,6}", cleaned):
+        return int(cleaned) * 60
+    for pattern, letter in _REMIND_UNIT_WORDS:
+        cleaned = pattern.sub(letter, cleaned)
+    match = _REMIND_TIME_RE.fullmatch(cleaned)
+    if not match or not any(match.groups()):
+        return None
+    hours, minutes, seconds = (int(part) if part else 0 for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _remind_dur(seconds: int) -> str:
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = []
+    for amount, word in ((hours, "hour"), (minutes, "minute"), (secs, "second")):
+        if amount:
+            parts.append(f"{amount} {word}{'' if amount == 1 else 's'}")
+    return " ".join(parts) or "0 seconds"
+
+
+_REMIND_STRIP_PATTERNS = (
+    re.compile(r"<(?:@[!&]?|#)[0-9]+>"),  # user, role and channel mentions
+    re.compile(r"<a?:[A-Za-z0-9_]+:[0-9]+>"),  # custom emoji
+    re.compile(r"<t:-?[0-9]+(?::[A-Za-z])?>"),  # timestamps
+    re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE),  # links
+)
+_REMIND_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2460-\u24FF\u25A0-\u27BF\u2900-\u297F\u2B00-\u2BFF"
+    "\u3030\u303D\u3297\u3299\uFE00-\uFE0F\u200D\u20E3\U000E0000-\U000E007F]"
+)
+_REMIND_MARKDOWN = {ord(ch): None for ch in "*~|`<>"}
+_REMIND_MARKDOWN[ord("_")] = " "
+
+
+def _remind_clean(text: str) -> str:
+    """The text made safe to say aloud and to post: no mentions, links, emoji, markdown or control characters."""
+    import unicodedata
+
+    for pattern in _REMIND_STRIP_PATTERNS:
+        text = pattern.sub(" ", text)
+    text = text.replace("@", "")  # "@everyone" becomes plain "everyone"
+    text = _REMIND_EMOJI_RE.sub("", text).translate(_REMIND_MARKDOWN)
+    text = "".join(
+        " " if unicodedata.category(ch) in ("Zs", "Zl", "Zp", "Cc") else ch
+        for ch in text
+        if unicodedata.category(ch) not in ("Cf", "Cs", "Co", "Cn")
+    )
+    return " ".join(text.split())
+
+
+def _remind_text(raw: str) -> str:
+    """The reminder as it will be saved and spoken ("" if nothing speakable is left)."""
+    text = re.sub(r"^(?:to\s+)+", "", _remind_clean(raw), flags=re.IGNORECASE)
+    return text[:REMIND_MAX_CHARS].strip()
+
+
+def _remind_name(display_name: str) -> str:
+    return _remind_clean(display_name)[:32].strip() or "Someone"
+
+
+# --- the Azure voice --------------------------------------------------------------------------------------------
+def _remind_azure_settings() -> Tuple[str, str, str, str]:
+    """(key, region, voice, problem). `problem` is "" when the settings are usable."""
+    key = (os.environ.get("AZURE_SPEECH_KEY") or "").strip()
+    region = (os.environ.get("AZURE_SPEECH_REGION") or "").strip().lower()
+    voice = (os.environ.get("AZURE_SPEECH_VOICE") or "").strip() or REMIND_DEFAULT_VOICE
+    if not key:
+        return key, region, voice, "AZURE_SPEECH_KEY is not set"
+    if not re.fullmatch(r"[a-z0-9-]{2,40}", region):
+        return key, region, voice, "AZURE_SPEECH_REGION is missing or not a valid region name (for example eastus)"
+    if not re.fullmatch(r"[A-Za-z0-9-]{3,80}", voice):
+        return key, region, voice, "AZURE_SPEECH_VOICE is not a valid voice name"
+    return key, region, voice, ""
+
+
+def _remind_ssml(voice: str, sentence: str) -> str:
+    match = re.match(r"^([a-z]{2,3}-[A-Za-z0-9]{2,8})-", voice)
+    lang = match.group(1) if match else "en-US"
+    return f"<speak version='1.0' xml:lang='{lang}'><voice name='{voice}'>{html.escape(sentence, quote=False)}</voice></speak>"
+
+
+def _remind_azure_request(key: str, region: str, ssml: str) -> Tuple[int, bytes]:
+    """One POST to Azure Text-to-Speech: the HTTP status and the audio (raw 48 kHz 16-bit mono). It blocks, so it runs
+    in a worker thread. A redirect counts as an error, so the key is only ever sent to Microsoft's own address."""
+    request = urllib.request.Request(
+        f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1",
+        data=ssml.encode("utf-8"),
+        method="POST",
+        headers={
+            "Ocp-Apim-Subscription-Key": key,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": "raw-48khz-16bit-mono-pcm",
+            "User-Agent": "PossBot",
+        },
+    )
+    try:
+        with urllib.request.build_opener(_NoRedirects).open(request, timeout=_REMIND_AZURE_TIMEOUT) as response:
+            return response.status, response.read(_REMIND_AZURE_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+
+
+def _remind_pcm(mono: bytes) -> bytes:
+    """Azure's mono audio as the stereo audio discord.py plays, with a little silence before and after it (so the
+    start isn't clipped while the bot is still connecting) and padded to whole 20 ms frames."""
+    import array
+    import sys
+
+    if len(mono) % 2:
+        mono = mono[:-1]
+    samples = array.array("h")
+    samples.frombytes(mono)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    stereo = array.array("h", [0]) * (len(samples) * 2)
+    stereo[0::2] = samples
+    stereo[1::2] = samples
+    if sys.byteorder == "big":
+        stereo.byteswap()
+    data = bytes(int(48000 * 0.5) * 4) + stereo.tobytes() + bytes(int(48000 * 0.3) * 4)
+    return data + bytes((-len(data)) % _REMIND_PCM_FRAME)
+
+
+def _remind_opus_ready() -> bool:
+    """True if the Opus audio library is loaded, loading it from the usual places if it isn't yet."""
+    try:
+        if discord.opus.is_loaded():
+            return True
+        import ctypes.util
+
+        for name in (ctypes.util.find_library("opus"), "libopus.so.0", "libopus.so", "libopus.0.dylib", "opus"):
+            if not name:
+                continue
+            try:
+                discord.opus.load_opus(name)
+            except Exception:
+                continue
+            if discord.opus.is_loaded():
+                return True
+    except Exception:
+        log.exception("Could not check for the Opus library")
+    return False
+
+
+def _remind_voice_problem() -> str:
+    """What stops the bot speaking, in a few words ("" if nothing does)."""
+    import importlib.util
+
+    if importlib.util.find_spec("nacl") is None:
+        return "PyNaCl isn't installed"
+    if importlib.util.find_spec("davey") is None:
+        return "davey isn't installed"
+    if not _remind_opus_ready():
+        return "the Opus audio library wasn't found"
+    return ""
+
+
+async def _remind_synthesise(sentence: str) -> bytes:
+    """The sentence as playable audio. Raises RuntimeError with a short reason if Azure doesn't deliver."""
+    key, region, voice, problem = _remind_azure_settings()
+    if problem:
+        raise RuntimeError(problem)
+    ssml = _remind_ssml(voice, sentence)
+    try:
+        status, body = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, _remind_azure_request, key, region, ssml),
+            _REMIND_AZURE_TOTAL_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        raise RuntimeError("Azure took too long to answer")
+    except OSError as exc:  # no network, DNS, timeout, TLS ...
+        raise RuntimeError(f"couldn't reach Azure ({type(exc).__name__})")
+    if status != 200:
+        raise RuntimeError(f"Azure answered with HTTP {status}" + (" (check the key and region)" if status in (401, 403) else ""))
+    if not body or len(body) > _REMIND_AZURE_MAX_BYTES:
+        raise RuntimeError("Azure sent back no usable audio")
+    return _remind_pcm(body)
+
+
+def _remind_peak(pcm: bytes) -> int:
+    """The loudest sample in the audio (0 means it is completely silent). Only used for the log line."""
+    import array
+
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
+    return max((abs(v) for v in samples), default=0)
+
+
+def _remind_version(package: str) -> str:
+    """"1.2.3" for an installed package, "MISSING" if it isn't installed. Only used for the log line."""
+    try:
+        from importlib import metadata
+
+        return metadata.version(package)
+    except Exception:
+        return "MISSING"
+
+
+@contextlib.contextmanager
+def _remind_debug_logging():
+    """With the REMIND_DEBUG environment variable set to 1, show discord.py's detailed voice and encryption messages
+    while a voice reminder runs (and put the log level back afterwards). For finding out why a reminder isn't heard."""
+    names = ("discord.gateway", "discord.voice_state", "discord.voice_client")
+    if (os.environ.get("REMIND_DEBUG") or "").strip() != "1":
+        yield
+        return
+    saved = [(name, logging.getLogger(name).level) for name in names]
+    for name in names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        for name, level in saved:
+            logging.getLogger(name).setLevel(level)
+
+
+_REMIND_ENCRYPTION_WAIT = 8.0  # seconds to wait for Discord's end-to-end voice encryption to be ready before speaking anyway
+_REMIND_NO_PEEK_WAIT = 2.0  # if discord.py's internals can't be looked at, wait this long instead
+
+
+async def _remind_wait_encrypted(voice_client: Any) -> None:
+    """Wait until the voice connection can send audio other people will hear. Discord's voice channels use end-to-end
+    encryption (DAVE) that finishes setting up a second or two AFTER "Voice connection complete"; audio sent before that
+    is silently dropped by the listeners' apps, so the reminder would play to nobody."""
+    connection = getattr(voice_client, "_connection", None)
+    if connection is None or not hasattr(connection, "can_encrypt"):
+        await asyncio.sleep(_REMIND_NO_PEEK_WAIT)
+        return
+    waited = 0.0
+    while waited < _REMIND_ENCRYPTION_WAIT:
+        try:
+            if connection.can_encrypt:
+                break
+        except Exception:
+            break
+        await asyncio.sleep(0.25)
+        waited += 0.25
+    log.info(
+        "Voice reminder: encryption %s after %.2f s (DAVE protocol version %s)",
+        "ready" if waited < _REMIND_ENCRYPTION_WAIT else "NOT ready", waited, getattr(connection, "dave_protocol_version", "?"),
+    )
+
+
+async def _remind_say_inner(channel: Any, sentence: str) -> str:
+    """Join `channel`, say `sentence`, leave. Returns "" if it was spoken, otherwise a short reason why not."""
+    import io
+
+    problem = _remind_voice_problem()
+    if problem:
+        return problem
+    guild = channel.guild
+    permissions = channel.permissions_for(guild.me)
+    if not (permissions.connect and permissions.speak):
+        return "I don't have Connect and Speak permission in that voice channel"
+    try:
+        pcm = await _remind_synthesise(sentence)
+    except RuntimeError as exc:
+        return str(exc)
+    voice_client = None
+    try:
+        if guild.voice_client is not None:  # left over from something else; only one connection per server is possible
+            await guild.voice_client.disconnect(force=True)
+        voice_client = await asyncio.wait_for(channel.connect(timeout=20, reconnect=False, self_deaf=True), 30)
+        await _remind_wait_encrypted(voice_client)
+        loop = asyncio.get_running_loop()
+        finished: "asyncio.Future[Any]" = loop.create_future()
+
+        def _after(error: Optional[BaseException]) -> None:
+            loop.call_soon_threadsafe(lambda: finished.done() or finished.set_result(error))
+
+        log.info("Voice reminder: playing %.1f s of audio, loudest sample %s of 32767", len(pcm) / 192000, _remind_peak(pcm))
+        voice_client.play(discord.PCMAudio(io.BytesIO(pcm)), after=_after)
+        error = await asyncio.wait_for(finished, len(pcm) / 192000 + 20)
+        if error is not None:
+            log.error("Voice playback failed: %r", error)
+            return "playing the audio failed"
+        return ""
+    except asyncio.TimeoutError:
+        return "joining or speaking in the voice channel timed out"
+    except Exception as exc:
+        log.exception("Voice reminder could not be spoken")
+        return f"the voice connection failed ({type(exc).__name__})"
+    finally:
+        if voice_client is not None:
+            try:
+                await asyncio.wait_for(voice_client.disconnect(force=True), 10)
+            except Exception:
+                log.exception("Could not leave the voice channel cleanly")
+
+
+async def _remind_say(channel: Any, sentence: str) -> str:
+    """Join `channel`, say `sentence`, leave. Returns "" if it was spoken, otherwise a short reason why not."""
+    with _remind_debug_logging():
+        return await _remind_say_inner(channel, sentence)
+
+
+# --- delivering reminders ---------------------------------------------------------------------------------------
+async def _remind_dm(member: Any, text: str) -> bool:
+    try:
+        await asyncio.wait_for(member.send(text, allowed_mentions=discord.AllowedMentions.none()), _SEND_TIMEOUT)
+        return True
+    except Exception:
+        log.warning("Could not DM a /remind reminder to %s", getattr(member, "id", "?"))
+        return False
+
+
+async def _remind_speak(record: dict) -> None:
+    """Deliver one reminder that has been taken off the waiting list: spoken if possible, otherwise as text."""
+    guild = bot.get_guild(record["guild_id"])
+    member = guild.get_member(record["user_id"]) if guild is not None else None
+    if guild is None or member is None:
+        log.info("/remind: dropped reminder %s (the server or the person is gone)", record["id"])
+        return
+    text = record["text"]
+    voice_state = getattr(member, "voice", None)
+    channel = getattr(voice_state, "channel", None)
+    if not isinstance(channel, discord.VoiceChannel):
+        await _remind_dm(member, f"\u23F0 Reminder: {text}\n(You weren't in a voice channel when it was due, so I couldn't read it out.)")
+        return
+    problem = await _remind_say(channel, f"{_remind_name(member.display_name)} asked to be reminded to {text}")
+    if not problem:
+        return
+    log.warning("/remind: could not speak reminder %s: %s", record["id"], problem)
+    try:
+        await asyncio.wait_for(
+            channel.send(
+                f"{member.mention} \u23F0 Reminder: {text}",
+                allowed_mentions=discord.AllowedMentions(everyone=False, users=[member], roles=False),
+            ),
+            _SEND_TIMEOUT,
+        )
+    except Exception:
+        await _remind_dm(member, f"\u23F0 Reminder: {text}\n(I couldn't read it out in the voice channel.)")
+
+
+async def _remind_deliver(reminder_id: str) -> None:
+    try:
+        record = _remind_store.get(reminder_id)
+        if record is None:
+            return
+        lock = _remind_locks.setdefault(record["guild_id"], asyncio.Lock())
+        async with lock:  # reminders for one server go one after another
+            record = _remind_store.get(reminder_id)  # it may have been cancelled (blacklist) while we waited
+            if record is None:
+                return
+            late = time.time() - record["due"]
+            claimed = await _remind_store.claim(reminder_id)
+            if claimed is None:
+                return
+            if late > REMIND_GRACE:
+                guild = bot.get_guild(claimed["guild_id"])
+                member = guild.get_member(claimed["user_id"]) if guild is not None else None
+                if member is not None:
+                    await _remind_dm(member, f"\u23F0 I was offline when your reminder was due, so I didn't read it out. It was: {claimed['text']}")
+                return
+            await _remind_speak(claimed)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("A /remind reminder could not be delivered")
+    finally:
+        _remind_inflight.discard(reminder_id)
+
+
+async def _remind_tick() -> None:
+    now = time.time()
+    due = sorted(
+        (item for item in list(_remind_store.reminders) if item["due"] <= now and item["id"] not in _remind_inflight),
+        key=lambda item: item["due"],
+    )
+    for record in due:
+        _remind_inflight.add(record["id"])
+        task = asyncio.create_task(_remind_deliver(record["id"]))
+        _remind_tasks.add(task)
+        task.add_done_callback(_remind_tasks.discard)
+
+
+async def _remind_loop() -> None:
+    log.info("Voice reminder timer started (%d reminder(s) waiting)", len(_remind_store.reminders))
+    while True:
+        try:
+            await _remind_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("The voice reminder timer hit an error and will keep going")
+        await asyncio.sleep(REMIND_POLL)
+
+
+@bot.listen("on_ready")
+async def remind_ready():
+    """Start the timer once (on_ready fires again after every reconnect) and log what voice reminders have to work with."""
+    global _remind_loop_task
+    try:
+        if _remind_loop_task is None or _remind_loop_task.done():
+            _remind_loop_task = asyncio.create_task(_remind_loop(), name="voice-reminders")
+            import importlib.util
+
+            _key, region, voice, problem = _remind_azure_settings()
+            if re.match(r"^(?:0\.(?:[2-9]|[1-9][0-9])|[1-9])", _remind_version("davey")):
+                log.warning(
+                    "Voice reminders: davey %s is too new for discord.py %s (davey 0.2 changed how encryption is set up), so "
+                    "reminders will not be heard. Set davey to >=0.1.0,<0.2 in requirements.txt.",
+                    _remind_version("davey"), getattr(discord, "__version__", "?"),
+                )
+            log.info(
+                "Voice reminders: discord.py %s, PyNaCl %s, davey %s, Opus library %s, Azure %s (region %s, voice %s)",
+                getattr(discord, "__version__", "?"),
+                _remind_version("PyNaCl"),
+                _remind_version("davey"),
+                "found" if _remind_opus_ready() else "NOT FOUND",
+                "ready" if not problem else f"NOT READY: {problem}",
+                region or "-", voice,
+            )
+    except Exception:
+        log.exception("The voice reminder timer could not be started")
+
+
+# --- the commands -----------------------------------------------------------------------------------------------
+@bot.tree.command(name="remind", description="Poss Bot joins your voice channel later and reads out a reminder.")
+@app_commands.describe(
+    when="How long from now: 5m, 90m, 2h or 1h30m (from 1 minute to 5 hours).",
+    reminder=f"What to be reminded about (at most {REMIND_MAX_CHARS} characters).",
+)
+@app_commands.rename(when="time")
+@app_commands.guild_only()
+async def remind_command(interaction: discord.Interaction, when: str, reminder: app_commands.Range[str, 1, REMIND_MAX_CHARS]):
+    none = discord.AllowedMentions.none()
+
+    async def say(message: str, public: bool = False) -> None:
+        # Refusals are private. Only a reminder that was really set is announced in the channel, so moderators can see how /remind is used.
+        await interaction.response.send_message(message, ephemeral=not public, allowed_mentions=none)
+
+    guild, member = interaction.guild, interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        await say("This command can only be used in a server.")
+        return
+    if _remind_store.is_blocked(guild.id, member.id):
+        await say("You've been blocked from using /remind in this server.")
+        return
+    if _remind_azure_settings()[3]:
+        log.warning("/remind was used but isn't set up: %s", _remind_azure_settings()[3])
+        await say("Voice reminders aren't set up yet.")
+        return
+    channel = getattr(getattr(member, "voice", None), "channel", None)
+    if not isinstance(channel, discord.VoiceChannel):
+        await say("Join a voice channel first (Stage channels don't work), then try again.")
+        return
+    seconds = _remind_parse_time(when)
+    if seconds is None:
+        await say("I couldn't read that time. Try something like `5m`, `90m`, `2h` or `1h30m`.")
+        return
+    if seconds < REMIND_MIN_SECONDS:
+        await say("The shortest reminder is **1 minute**.")
+        return
+    if seconds > REMIND_MAX_SECONDS:
+        await say("The longest reminder is **5 hours**.")
+        return
+    if len(reminder) > REMIND_MAX_CHARS:
+        await say(f"Keep it to {REMIND_MAX_CHARS} characters or fewer.")
+        return
+    text = _remind_text(reminder)
+    if not text:
+        await say("There's nothing I could say out loud in that (links, emoji and mentions are removed). Please use plain words.")
+        return
+    wait = REMIND_COOLDOWN - (time.monotonic() - _remind_cooldown.get((guild.id, member.id), -1e9))
+    if wait > 0:
+        await say(f"Please wait {int(wait) + 1} more second(s) before setting another reminder.")
+        return
+
+    now = time.time()
+    record = {"id": secrets.token_hex(4), "guild_id": guild.id, "user_id": member.id, "text": text, "due": now + seconds, "created": now}
+    try:
+        result = await _remind_store.add_checked(record, REMIND_MAX_PENDING)
+    except OSError:
+        log.exception("/remind could not save a reminder")
+        await say("I couldn't save that reminder, so nothing was set. Please try again in a moment.")
+        return
+    if result == "blocked":
+        await say("You've been blocked from using /remind in this server.")
+        return
+    if result == "full":
+        await say(f"You already have {REMIND_MAX_PENDING} reminders waiting. Wait for one to go off, then try again.")
+        return
+    _remind_cooldown[(guild.id, member.id)] = time.monotonic()
+    await say(
+        f"\u23F0 {member.mention} I will remind you in {channel.mention} in **{_remind_dur(seconds)}** "
+        f"(<t:{int(record['due'])}:t>) about: \u201C{discord.utils.escape_markdown(text)}\u201D",
+        public=True,
+    )
+
+
+@bot.tree.command(name="blacklist", description="Block someone from /remind (or unblock them). Leave user empty to see the list.")
+@app_commands.describe(user="Who to block or unblock (pick from the suggestions or enter their user ID). Leave empty to see who is blocked.")
+@app_commands.default_permissions(mute_members=True)
+@app_commands.checks.has_permissions(mute_members=True)
+@app_commands.guild_only()
+async def blacklist_command(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    await interaction.response.defer(ephemeral=True)
+    none = discord.AllowedMentions.none()
+    guild = interaction.guild
+    assert guild is not None  # guaranteed by guild_only()
+
+    if user is None:
+        ids = _remind_store.blocked_ids(guild.id)
+        if not ids:
+            await interaction.followup.send("Nobody is blocked from /remind.", ephemeral=True, allowed_mentions=none)
+            return
+        lines = []
+        for user_id in ids[:40]:
+            found = guild.get_member(user_id)
+            lines.append(f"\u2022 {_who(found.display_name, user_id)}" if found else f"\u2022 (`{user_id}`)")
+        more = f"\n\u2026and {len(ids) - 40} more." if len(ids) > 40 else ""
+        await interaction.followup.send(
+            f"**Blocked from /remind** ({len(ids)}):\n" + "\n".join(lines) + more, ephemeral=True, allowed_mentions=none
+        )
+        return
+
+    if user.bot:
+        await interaction.followup.send("Bots can't use /remind, so there's nothing to block.", ephemeral=True, allowed_mentions=none)
+        return
+    try:
+        now_blocked, cancelled = await _remind_store.toggle_block(guild.id, user.id)
+    except OSError:
+        log.exception("/blacklist could not save")
+        await interaction.followup.send("I couldn't save that change, so nothing was changed. Please try again.", ephemeral=True, allowed_mentions=none)
+        return
+
+    name = user.display_name
+    if now_blocked:
+        reply = f"\U0001F6AB **{discord.utils.escape_markdown(name)}** is now blocked from /remind."
+        if cancelled:
+            reply += f" Their {cancelled} waiting reminder(s) were cancelled."
+        embed = _rem_embed(
+            "/remind blocked",
+            f"**Who:** {_who(name, user.id)}\n**By:** {_who(interaction.user.display_name, interaction.user.id)}"
+            + (f"\n**Cancelled reminders:** {cancelled}" if cancelled else ""),
+            0xE74C3C,
+        )
+    else:
+        reply = f"\u2705 **{discord.utils.escape_markdown(name)}** can use /remind again."
+        embed = _rem_embed(
+            "/remind unblocked",
+            f"**Who:** {_who(name, user.id)}\n**By:** {_who(interaction.user.display_name, interaction.user.id)}",
+            0x2ECC71,
+        )
+    problem = await _mod_log(guild, embed)
+    if problem:
+        reply += f"\n(I couldn\u2019t write it to the mod-log: {problem}.)"
+    await interaction.followup.send(reply, ephemeral=True, allowed_mentions=none)
+
+
+async def _remind_commands_followup(interaction: discord.Interaction) -> None:
+    """The second /commands message: the voice reminder commands (the first one is already close to Discord's limit)."""
+    try:
+        await interaction.followup.send(
+            "`/remind` -- Poss Bot joins your voice channel later and reads your reminder out loud "
+            "(you must be in voice; 1 minute to 5 hours; up to 100 characters). Example: `/remind 5m buy siege weapons`.\n"
+            "`/blacklist` -- Blocks someone from /remind, or unblocks them; leave user empty to see the list. Needs Mute Members.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except Exception:
+        log.exception("Could not send the voice reminder part of /commands")
 
 
 # --------------------------------------------------------------------------
