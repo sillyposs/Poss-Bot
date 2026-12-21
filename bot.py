@@ -10316,8 +10316,10 @@ async def announce_command(interaction: discord.Interaction):
 #
 # /remind <time> <reminder>   Someone who is in a voice channel says how long to wait (1 minute to 5 hours) and what
 #                             to be reminded about (at most 100 characters). When the time is up, the bot joins the
-#                             voice channel that person is in, says "<name> asked to be reminded to <reminder>" out
-#                             loud, and leaves. The voice is made by Azure Text-to-Speech.
+#                             voice channel that person is in, says "Reminding <name>: <reminder>" out loud, and
+#                             leaves. The voice is made by Azure Text-to-Speech. When a reminder is set, the bot posts
+#                             a public embed in the channel (so staff can see how /remind is used); when the reminder
+#                             goes off, that embed is edited to show what happened (spoken, sent by DM, missed ...).
 # /blacklist [user]           Needs Mute Members. Blocks a person from /remind (or unblocks them if they were already
 #                             blocked) and cancels their waiting reminders. With nobody picked it lists who is blocked.
 #
@@ -10359,6 +10361,12 @@ def _remind_valid_record(value: Any) -> bool:
             return False
     for key in ("due", "created"):
         if not isinstance(value.get(key), (int, float)) or isinstance(value.get(key), bool):
+            return False
+    for key in ("channel_id", "message_id", "voice_id"):  # optional: where the public embed is, and the voice channel
+        if key in value and (not isinstance(value[key], int) or isinstance(value[key], bool)):
+            return False
+    for key in ("name", "avatar"):  # optional: how the embed shows the person
+        if key in value and not isinstance(value[key], str):
             return False
     return isinstance(value.get("id"), str) and bool(value["id"]) and isinstance(value.get("text"), str) and bool(value["text"])
 
@@ -10479,21 +10487,31 @@ class RemindStore:
                 self.reminders = remaining
             return record
 
-    async def toggle_block(self, guild_id: int, user_id: int) -> Tuple[bool, int]:
+    async def attach_message(self, reminder_id: str, channel_id: int, message_id: int) -> bool:
+        """Remember which public message shows this reminder, so it can be edited when the reminder goes off."""
+        async with self._guard():
+            record = self.get(reminder_id)
+            if record is None:
+                return False  # it already went off
+            updated = dict(record, channel_id=channel_id, message_id=message_id)
+            self._write([updated if item["id"] == reminder_id else item for item in self.reminders], self.blacklist)
+            return True
+
+    async def toggle_block(self, guild_id: int, user_id: int) -> Tuple[bool, List[dict]]:
         """Block the person if they weren't blocked, unblock them if they were. Blocking also cancels their waiting
-        reminders in that server. Returns (now blocked, how many reminders were cancelled)."""
+        reminders in that server. Returns (now blocked, the reminders that were cancelled)."""
         async with self._guard():
             key = str(guild_id)
             blocked = list(self.blacklist.get(key, []))
             blacklist = {name: list(ids) for name, ids in self.blacklist.items()}
             if user_id in blocked:
                 blocked.remove(user_id)
-                now_blocked, reminders, cancelled = False, self.reminders, 0
+                now_blocked, reminders, cancelled = False, self.reminders, []
             else:
                 blocked.append(user_id)
                 now_blocked = True
                 reminders = [i for i in self.reminders if not (i["guild_id"] == guild_id and i["user_id"] == user_id)]
-                cancelled = len(self.reminders) - len(reminders)
+                cancelled = [i for i in self.reminders if i["guild_id"] == guild_id and i["user_id"] == user_id]
             if blocked:
                 blacklist[key] = blocked
             else:
@@ -10829,22 +10847,64 @@ async def _remind_dm(member: Any, text: str) -> bool:
         return False
 
 
-async def _remind_speak(record: dict) -> None:
-    """Deliver one reminder that has been taken off the waiting list: spoken if possible, otherwise as text."""
+_REMIND_BLUE = 0x5865F2
+_REMIND_STATUS = {  # what happened -> (side-bar colour, text for the Status field)
+    "spoken": (0x23A559, "\u2705 Spoken at {t}"),
+    "dm": (0xF0B232, "\U0001F4E9 Sent by DM (you had left voice)"),
+    "dm_fallback": (0xF0B232, "\U0001F4E9 Couldn't speak, sent by DM"),
+    "text": (0xF0B232, "\U0001F4AC Couldn't speak, sent as text"),
+    "failed": (0xDA373C, "\u26A0\uFE0F Couldn't deliver it"),
+    "missed": (0x80848E, "\u231B Missed: the bot was offline"),
+    "cancelled": (0xDA373C, "\U0001F6AB Cancelled: blocked from /remind"),
+    "dropped": (0x80848E, "Dropped: they left the server"),
+}
+
+
+def _remind_embed(record: dict, status: Optional[str] = None) -> discord.Embed:
+    """The public embed for a reminder: blue while it waits, then coloured by what happened (`status`)."""
+    colour, template = _REMIND_STATUS[status] if status else (_REMIND_BLUE, "")
+    embed = discord.Embed(
+        description=f"\u23F0 \u201C{discord.utils.escape_markdown(record['text'])}\u201D", colour=discord.Colour(colour)
+    )
+    embed.set_author(name=record.get("name") or "Someone", icon_url=record.get("avatar") or None)
+    embed.add_field(name="Where", value=f"<#{record['voice_id']}>" if record.get("voice_id") else "Voice channel", inline=True)
+    if status:
+        embed.add_field(name="Status", value=template.format(t=f"<t:{int(time.time())}:t>"), inline=True)
+    else:
+        embed.add_field(name="When", value=f"<t:{int(record['due'])}:R> (<t:{int(record['due'])}:t>)", inline=True)
+    embed.set_footer(text=f"User ID {record['user_id']}")
+    return embed
+
+
+async def _remind_update_message(record: dict, status: str) -> None:
+    """Edit the public embed to show what happened. Never raises: the reminder itself matters more than its embed."""
+    channel_id, message_id = record.get("channel_id"), record.get("message_id")
+    if not channel_id or not message_id:
+        return
+    try:
+        message = bot.get_partial_messageable(channel_id).get_partial_message(message_id)
+        await asyncio.wait_for(message.edit(embed=_remind_embed(record, status)), _SEND_TIMEOUT)
+    except Exception:
+        log.warning("/remind: could not update the public message for reminder %s", record.get("id"))
+
+
+async def _remind_speak(record: dict) -> str:
+    """Deliver one reminder that has been taken off the waiting list: spoken if possible, otherwise as text.
+    Returns what happened: "spoken", "dm", "dm_fallback", "text", "failed" or "dropped"."""
     guild = bot.get_guild(record["guild_id"])
     member = guild.get_member(record["user_id"]) if guild is not None else None
     if guild is None or member is None:
         log.info("/remind: dropped reminder %s (the server or the person is gone)", record["id"])
-        return
+        return "dropped"
     text = record["text"]
     voice_state = getattr(member, "voice", None)
     channel = getattr(voice_state, "channel", None)
     if not isinstance(channel, discord.VoiceChannel):
-        await _remind_dm(member, f"\u23F0 Reminder: {text}\n(You weren't in a voice channel when it was due, so I couldn't read it out.)")
-        return
-    problem = await _remind_say(channel, f"{_remind_name(member.display_name)} asked to be reminded to {text}")
+        sent = await _remind_dm(member, f"\u23F0 Reminder: {text}\n(You weren't in a voice channel when it was due, so I couldn't read it out.)")
+        return "dm" if sent else "failed"
+    problem = await _remind_say(channel, f"Reminding {_remind_name(member.display_name)}: {text}")
     if not problem:
-        return
+        return "spoken"
     log.warning("/remind: could not speak reminder %s: %s", record["id"], problem)
     try:
         await asyncio.wait_for(
@@ -10854,8 +10914,10 @@ async def _remind_speak(record: dict) -> None:
             ),
             _SEND_TIMEOUT,
         )
+        return "text"
     except Exception:
-        await _remind_dm(member, f"\u23F0 Reminder: {text}\n(I couldn't read it out in the voice channel.)")
+        sent = await _remind_dm(member, f"\u23F0 Reminder: {text}\n(I couldn't read it out in the voice channel.)")
+        return "dm_fallback" if sent else "failed"
 
 
 async def _remind_deliver(reminder_id: str) -> None:
@@ -10877,8 +10939,10 @@ async def _remind_deliver(reminder_id: str) -> None:
                 member = guild.get_member(claimed["user_id"]) if guild is not None else None
                 if member is not None:
                     await _remind_dm(member, f"\u23F0 I was offline when your reminder was due, so I didn't read it out. It was: {claimed['text']}")
+                await _remind_update_message(claimed, "missed" if member is not None else "dropped")
                 return
-            await _remind_speak(claimed)
+            outcome = await _remind_speak(claimed)
+            await _remind_update_message(claimed, outcome)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -10994,7 +11058,10 @@ async def remind_command(interaction: discord.Interaction, when: str, reminder: 
         return
 
     now = time.time()
-    record = {"id": secrets.token_hex(4), "guild_id": guild.id, "user_id": member.id, "text": text, "due": now + seconds, "created": now}
+    record = {
+        "id": secrets.token_hex(4), "guild_id": guild.id, "user_id": member.id, "text": text, "due": now + seconds, "created": now,
+        "name": _remind_name(member.display_name), "avatar": str(member.display_avatar.url), "voice_id": channel.id,
+    }
     try:
         result = await _remind_store.add_checked(record, REMIND_MAX_PENDING)
     except OSError:
@@ -11008,11 +11075,12 @@ async def remind_command(interaction: discord.Interaction, when: str, reminder: 
         await say(f"You already have {REMIND_MAX_PENDING} reminders waiting. Wait for one to go off, then try again.")
         return
     _remind_cooldown[(guild.id, member.id)] = time.monotonic()
-    await say(
-        f"\u23F0 {member.mention} I will remind you in {channel.mention} in **{_remind_dur(seconds)}** "
-        f"(<t:{int(record['due'])}:t>) about: \u201C{discord.utils.escape_markdown(text)}\u201D",
-        public=True,
-    )
+    await interaction.response.send_message(embed=_remind_embed(record), allowed_mentions=none)  # public, on purpose
+    try:
+        sent = await interaction.original_response()
+        await _remind_store.attach_message(record["id"], sent.channel.id, sent.id)
+    except Exception:
+        log.warning("/remind: could not remember the public message for reminder %s; it won't be updated later", record["id"])
 
 
 @bot.tree.command(name="blacklist", description="Block someone from /remind (or unblock them). Leave user empty to see the list.")
@@ -11045,7 +11113,8 @@ async def blacklist_command(interaction: discord.Interaction, user: Optional[dis
         await interaction.followup.send("Bots can't use /remind, so there's nothing to block.", ephemeral=True, allowed_mentions=none)
         return
     try:
-        now_blocked, cancelled = await _remind_store.toggle_block(guild.id, user.id)
+        now_blocked, cancelled_records = await _remind_store.toggle_block(guild.id, user.id)
+        cancelled = len(cancelled_records)
     except OSError:
         log.exception("/blacklist could not save")
         await interaction.followup.send("I couldn't save that change, so nothing was changed. Please try again.", ephemeral=True, allowed_mentions=none)
@@ -11073,6 +11142,8 @@ async def blacklist_command(interaction: discord.Interaction, user: Optional[dis
     if problem:
         reply += f"\n(I couldn\u2019t write it to the mod-log: {problem}.)"
     await interaction.followup.send(reply, ephemeral=True, allowed_mentions=none)
+    for record in cancelled_records:  # show on their public embeds that these were cancelled
+        await _remind_update_message(record, "cancelled")
 
 
 async def _remind_commands_followup(interaction: discord.Interaction) -> None:
@@ -11087,6 +11158,120 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
         )
     except Exception:
         log.exception("Could not send the voice reminder part of /commands")
+
+
+# --------------------------------------------------------------------------
+# What's new (posted once in the mod-log channel after a new version starts)
+#
+# To announce a release: (1) raise BOT_VERSION, (2) add a new entry at the TOP of BOT_CHANGELOG, (3) push. When the bot
+# starts and the version differs from the one it last announced, it posts the new entries in the mod-log channel and
+# remembers the version, so ordinary restarts post nothing. The very first time (no memory file yet) only the newest
+# entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
+# --------------------------------------------------------------------------
+
+BOT_VERSION = "1.14.0"
+BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.14.0",
+        "21 Dec 2026",
+        [
+            "\u23F0 **/remind** \u2014 in a voice channel, `/remind 5m buy siege weapons` makes Poss Bot join later and read it out "
+            "(1 minute to 5 hours). Each reminder is shown publicly as a card that updates when it has been delivered.",
+            "\U0001F6AB **/blacklist** (Mute Members) \u2014 blocks or unblocks someone from /remind. Every block is logged here.",
+            "\U0001F4C5 **/limited** and **/unverified** now show the date each member joined.",
+        ],
+    ),
+]
+
+WHATSNEW_STATE_FILE = Path(
+    os.environ.get("WHATSNEW_STATE_PATH")
+    or (Path("/data/whatsnew_state.json") if Path("/data").is_dir() else Path(__file__).parent / "whatsnew_state.json")
+)
+_WHATSNEW_MAX_ENTRIES = 5  # most versions posted in one go
+_whatsnew_done = False
+
+
+def _whatsnew_key(version: Any) -> Optional[Tuple[int, int, int]]:
+    """'1.14.0' -> (1, 14, 0); anything that is not three whole numbers -> None."""
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})", version.strip())
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def _whatsnew_entries(last: Optional[str]) -> List[Tuple[str, str, List[str]]]:
+    """The changelog entries that still have to be announced, newest first (at most _WHATSNEW_MAX_ENTRIES)."""
+    current = _whatsnew_key(BOT_VERSION)
+    if current is None:
+        return []
+    entries = [e for e in BOT_CHANGELOG if _whatsnew_key(e[0]) is not None and _whatsnew_key(e[0]) <= current]
+    entries.sort(key=lambda e: _whatsnew_key(e[0]), reverse=True)
+    previous = _whatsnew_key(last)
+    if previous is None:  # first time ever (or a damaged memory file): just the newest entry
+        return entries[:1]
+    if previous >= current:
+        return []
+    return [e for e in entries if _whatsnew_key(e[0]) > previous][:_WHATSNEW_MAX_ENTRIES]
+
+
+def _whatsnew_embed(entries: List[Tuple[str, str, List[str]]]) -> discord.Embed:
+    newest_version, newest_date, _ = entries[0]
+    blocks = []
+    for version, date, lines in entries:
+        head = f"**v{version}** \u2014 {date}\n" if len(entries) > 1 else ""
+        blocks.append(head + "\n".join(f"\u2022 {line}" for line in lines))
+    text = "\n\n".join(blocks)
+    if len(text) > 4000:
+        text = text[:3990].rstrip() + "\u2026"
+    embed = discord.Embed(title=f"\U0001F4E3 What\u2019s new in Poss Bot v{newest_version}", description=text, colour=0x5865F2)
+    embed.set_footer(text=f"Poss Bot v{newest_version} \u00B7 {newest_date}")
+    return embed
+
+
+def _whatsnew_read() -> Optional[str]:
+    try:
+        data = json.loads(WHATSNEW_STATE_FILE.read_text(encoding="utf-8"))
+        value = data.get("announced") if isinstance(data, dict) else None
+        return value if _whatsnew_key(value) is not None else None
+    except FileNotFoundError:
+        return None
+    except Exception:
+        log.warning("What's new: could not read %s; treating this as the first announcement", WHATSNEW_STATE_FILE)
+        return None
+
+
+def _whatsnew_save(version: str) -> None:
+    temp = WHATSNEW_STATE_FILE.with_name(WHATSNEW_STATE_FILE.name + ".tmp")
+    temp.write_text(json.dumps({"version": 1, "announced": version}, indent=2), encoding="utf-8")
+    os.replace(temp, WHATSNEW_STATE_FILE)  # all-or-nothing swap
+
+
+@bot.listen("on_ready")
+async def whatsnew_ready():
+    """Post the changelog to the mod-log channel if this version has not been announced yet. Once per start-up (on_ready
+    fires again after every reconnect); never raises."""
+    global _whatsnew_done
+    if _whatsnew_done:
+        return
+    _whatsnew_done = True
+    try:
+        log.info("Poss Bot v%s", BOT_VERSION)
+        entries = _whatsnew_entries(_whatsnew_read())
+        if not entries:
+            return
+        channel = bot.get_channel(MOD_LOG_CHANNEL_ID)
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            log.warning("What's new: the mod-log channel is not available, so v%s was not announced (it will be tried again at the next start)", BOT_VERSION)
+            return
+        problem = await _mod_log(guild, _whatsnew_embed(entries))
+        if problem:
+            log.warning("What's new: v%s was not announced (%s); it will be tried again at the next start", BOT_VERSION, problem)
+            return
+        _whatsnew_save(BOT_VERSION)
+        log.info("What's new: announced v%s in the mod-log channel", BOT_VERSION)
+    except Exception:
+        log.exception("What's new: could not announce v%s", BOT_VERSION)
 
 
 # --------------------------------------------------------------------------
