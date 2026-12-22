@@ -67,15 +67,15 @@ Seven slash commands:
               message, no Add Gamertag step); No, or no answer, changes nothing (see "/tkl:
               promoting a Limited Access member to Full Access" further down).
 
-  /announce   Posts an announcement embed (a title, a description and an optional image, with
-              "Announced by <name>" as its footer) in a channel the moderator picks, with an
+  /announce   Posts an announcement embed (a title, a description, an optional image and an optional
+              footer, with the moderator's name and avatar at the top) in a channel the moderator picks, with an
               optional ping above it for @everyone, @here and/or chosen roles. It opens a private
               draft: a channel picker, a role picker, @everyone / @here buttons, a "Write
               announcement" button (a form), a live preview, Send and Cancel. Requires Manage
               Messages. The pings are sent by the bot itself, with its own permissions, so they
               work even for a moderator who does not have Discord's "Mention @everyone, @here and
-              All Roles" permission. Announcements are not logged anywhere; the footer of each one
-              says who sent it.
+              All Roles" permission. Announcements are not logged anywhere; the name and avatar at
+              the top of each one say who sent it.
 
   /commands   Lists this bot's commands and what they do. Open to everyone.
 
@@ -9852,8 +9852,8 @@ async def unlock_channel_autocomplete(interaction: discord.Interaction, current:
 # /announce opens a private draft (only the moderator can see it) with:
 #   * a channel picker,
 #   * a role picker, and @everyone / @here buttons, for the pings,
-#   * a "Write announcement" button that opens a form: Title, Description and an optional Image link,
-#   * a live preview of the embed exactly as it will be posted, with the footer "Announced by <name>",
+#   * a "Write announcement" button that opens a form: Title, Description, an optional Image link and an optional Footer,
+#   * a live preview of the embed exactly as it will be posted, with the moderator's name and avatar at the top,
 #   * Send and Cancel.
 # Nothing is posted until Send is pressed.
 #
@@ -9867,8 +9867,8 @@ async def unlock_channel_autocomplete(interaction: discord.Interaction, current:
 # that can ping is the line the bot builds itself from the picks above the embed (allowed_mentions lists exactly those
 # and nothing else); nothing typed into the Title or Description can ping anyone, because mentions inside an embed never do.
 #
-# Nothing is logged: no mod-log entry and no console line for an announcement (the footer of each one already says who
-# sent it). Only failures are written to the console log, so that a problem can be tracked down.
+# Nothing is logged: no mod-log entry and no console line for an announcement (the name and avatar at the top of each one
+# already say who sent it). Only failures are written to the console log, so that a problem can be tracked down.
 # --------------------------------------------------------------------------
 
 _ANNOUNCE_COLOUR = 0x3498DB         # the stripe down the side of the announcement (and of the preview)
@@ -9876,6 +9876,7 @@ _ANNOUNCE_TIMEOUT = 600             # seconds a draft stays usable after the las
 _ANNOUNCE_TITLE_MAX = 256           # Discord's limit for an embed title
 _ANNOUNCE_DESCRIPTION_MAX = 4000    # the longest a form box can be (an embed could hold 4096)
 _ANNOUNCE_IMAGE_MAX = 1000          # the longest image link accepted
+_ANNOUNCE_FOOTER_MAX = 256          # the longest footer accepted (Discord's limit is 2048; a form box is one line)
 _ANNOUNCE_MAX_ROLES = 25            # the most roles one Discord role picker can hold
 
 
@@ -9890,6 +9891,7 @@ class _AnnounceDraft:
         self.title = ""
         self.description = ""
         self.image_url = ""
+        self.footer = ""
 
     def has_content(self) -> bool:
         """True once there is something to post (a title, a description or an image)."""
@@ -9916,7 +9918,8 @@ def _announce_clean_link(text: str) -> Tuple[str, str]:
 
 def _announce_embed(draft: "_AnnounceDraft", moderator: Any, preview: bool = False) -> discord.Embed:
     """The announcement itself, and (preview=True) the same thing shown to the moderator while they are drafting it.
-    The footer always says who posted it: footers are plain text, so it is their server name, not a mention."""
+    The top of the embed always says who posted it (their server name and avatar: plain text, not a mention). The footer
+    is only there when the moderator wrote one."""
     description = draft.description or None
     if preview and not draft.has_content():
         description = "*Nothing written yet. Press **Write announcement** to add a title and a description.*"
@@ -9925,7 +9928,9 @@ def _announce_embed(draft: "_AnnounceDraft", moderator: Any, preview: bool = Fal
     )
     if draft.image_url:
         embed.set_image(url=draft.image_url)
-    embed.set_footer(text=f"Announced by {moderator.display_name}", icon_url=moderator.display_avatar.url)
+    embed.set_author(name=moderator.display_name, icon_url=moderator.display_avatar.url)
+    if draft.footer:
+        embed.set_footer(text=draft.footer)
     return embed
 
 
@@ -9992,7 +9997,7 @@ def _announce_status(guild: discord.Guild, draft: "_AnnounceDraft", notice: str 
 
 
 class _AnnounceModal(discord.ui.Modal):
-    """The form behind "Write announcement": Title, Description and an optional Image link. It starts with what
+    """The form behind "Write announcement": Title, Description, an optional Image link and an optional Footer. It starts with what
     has been written so far, so pressing the button again edits the draft instead of starting over."""
 
     def __init__(self, owner: "_AnnounceView") -> None:
@@ -10011,9 +10016,14 @@ class _AnnounceModal(discord.ui.Modal):
             label="Image link (optional)", style=discord.TextStyle.short, required=False, max_length=_ANNOUNCE_IMAGE_MAX,
             default=draft.image_url or None, placeholder="https://...",
         )
+        self.footer_input = discord.ui.TextInput(
+            label="Footer (optional)", style=discord.TextStyle.short, required=False, max_length=_ANNOUNCE_FOOTER_MAX,
+            default=draft.footer or None, placeholder="Small text at the bottom (optional)",
+        )
         self.add_item(self.title_input)
         self.add_item(self.description_input)
         self.add_item(self.image_input)
+        self.add_item(self.footer_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         view = self.owner
@@ -10043,6 +10053,7 @@ class _AnnounceModal(discord.ui.Modal):
         view.draft.title = title
         view.draft.description = description
         view.draft.image_url = link
+        view.draft.footer = self.footer_input.value.strip()
         await view.refresh(interaction, "\n".join(notices))
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -11169,8 +11180,19 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.14.0"
+BOT_VERSION = "1.15.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.15.0",
+        "22 Dec 2026",
+        [
+            "\U0001F44B **Welcome message** \u2014 Poss Bot now posts the new-member welcome in the welcome channel, taking over "
+            "from Carl-bot, whose reliability and stability have been questionable recently. Same wording, now with the member "
+            "count worked out live.",
+            "\U0001F4E3 Tweaked **/announce** to free up the footer: the poster\u2019s name and avatar now sit at the top, and the "
+            "footer is optional.",
+        ],
+    ),
     (
         "1.14.0",
         "21 Dec 2026",
@@ -11272,6 +11294,100 @@ async def whatsnew_ready():
         log.info("What's new: announced v%s in the mod-log channel", BOT_VERSION)
     except Exception:
         log.exception("What's new: could not announce v%s", BOT_VERSION)
+
+
+# --------------------------------------------------------------------------
+# Welcome message  (takes over from Carl-bot)
+#
+# When someone joins the main server, the bot posts the welcome in the welcome channel: the new member's mention above an
+# embed (title, text with the member's name and their place in the count, the crest thumbnail, and a footer with the
+# server name and the Xbox regions). The "203rd" is the server's live member count at the moment of the join (bots
+# included, as Carl-bot did), so nothing is stored. Only the new member can be pinged by it.
+#
+# It needs the Server Members Intent (already on) and Send Messages + Embed Links in the welcome channel. The two pictures
+# are the files welcome_thumbnail.png and welcome_footer.png, kept next to bot.py in the repository; if they can't be
+# found the welcome is still posted, just without pictures. Joins in any other server (the test server) are ignored,
+# because the server is taken from the welcome channel itself. Bots that join are not welcomed. Turn Carl-bot's welcome
+# off, or both will post.
+# --------------------------------------------------------------------------
+
+WELCOME_CHANNEL_ID = 1240321582434484318
+WELCOME_COLOUR = 0x015AE9
+WELCOME_THUMBNAIL_FILE = Path(__file__).parent / "welcome_thumbnail.png"
+WELCOME_FOOTER_FILE = Path(__file__).parent / "welcome_footer.png"
+_WELCOME_RULES_URL = "https://support.discord.com/hc/en-us/articles/360003953831-Discord-and-Xbox-Connection-FAQ"
+
+
+def _welcome_ordinal(number: int) -> str:
+    """203 -> '203rd', 11 -> '11th', 112 -> '112th', 1 -> '1st'."""
+    if 10 <= number % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+    return f"{number}{suffix}"
+
+
+def _welcome_embed(member: Any, count: int, thumbnail: bool, footer_icon: bool) -> discord.Embed:
+    """The welcome embed. thumbnail / footer_icon say whether the two pictures will be attached to the message."""
+    server = member.guild.name
+    name = discord.utils.escape_markdown(member.display_name)
+    embed = discord.Embed(
+        title=f"Welcome to {server}!",
+        description=(
+            f"Hello {name}, welcome to {server} and becoming our {_welcome_ordinal(count)} member! "
+            "To gain access to the server, please post a screenshot of your ESO **character login screen** with your "
+            "Gamertag clearly displayed ***__NOT__*** the guild roster. Additionally, please link your Xbox Live account "
+            f"to your Discord. [Learn how]({_WELCOME_RULES_URL})"
+        ),
+        colour=discord.Colour(WELCOME_COLOUR),
+    )
+    if thumbnail:
+        embed.set_thumbnail(url="attachment://" + WELCOME_THUMBNAIL_FILE.name)
+    footer_text = f"{server} | Xbox EU \u2022 Xbox NA"
+    if footer_icon:
+        embed.set_footer(text=footer_text, icon_url="attachment://" + WELCOME_FOOTER_FILE.name)
+    else:
+        embed.set_footer(text=footer_text)
+    return embed
+
+
+@bot.listen("on_member_join")
+async def welcome_member(member: discord.Member):
+    """Post the welcome for a new member. Never raises."""
+    try:
+        channel = bot.get_channel(WELCOME_CHANNEL_ID)
+        if channel is None or getattr(channel, "guild", None) is None or member.guild.id != channel.guild.id:
+            return  # some other server (the test server), or the welcome channel isn't available
+        if member.bot:
+            return
+        have_pictures = WELCOME_THUMBNAIL_FILE.is_file() and WELCOME_FOOTER_FILE.is_file()
+        if not have_pictures:
+            log.warning("Welcome message: a picture file is missing next to bot.py, so the welcome is posted without pictures")
+        files = [discord.File(WELCOME_THUMBNAIL_FILE), discord.File(WELCOME_FOOTER_FILE)] if have_pictures else discord.utils.MISSING
+        embed = _welcome_embed(member, member.guild.member_count or len(member.guild.members), have_pictures, have_pictures)
+        await asyncio.wait_for(
+            channel.send(
+                content=member.mention,
+                embed=embed,
+                files=files,
+                allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+            ),
+            timeout=_SEND_TIMEOUT,
+        )
+        log.info("Welcome message posted for member %s", member.id)
+    except Exception:
+        log.exception("Welcome message: could not welcome member %s", getattr(member, "id", "?"))
+
+
+@bot.listen("on_ready")
+async def welcome_ready():
+    """One console line saying whether the welcome message can work."""
+    channel = bot.get_channel(WELCOME_CHANNEL_ID)
+    log.info(
+        "Welcome message: channel %s, pictures %s",
+        f"#{channel.name}" if channel is not None else "NOT FOUND (no welcome will be posted)",
+        "found" if WELCOME_THUMBNAIL_FILE.is_file() and WELCOME_FOOTER_FILE.is_file() else "MISSING (welcome will have no pictures)",
+    )
 
 
 # --------------------------------------------------------------------------
