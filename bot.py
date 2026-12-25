@@ -11180,8 +11180,25 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.15.0"
+BOT_VERSION = "1.17.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.17.0",
+        "25 Dec 2026",
+        [
+            "\U0001F4DC **Server logs** \u2014 Poss Bot now also logs channel, role, server and emoji changes, timeouts and "
+            "name changes here, with who did it, taking over more from Carl-bot.",
+            "\U0001F194 Member joined and left posts now show the member\u2019s ID in the footer again, as Carl-bot did.",
+        ],
+    ),
+    (
+        "1.16.0",
+        "23 Dec 2026",
+        [
+            "\U0001F4CB **Member logs** \u2014 joins, leaves and role changes are now logged by Poss Bot instead of Carl-bot, "
+            "same look as before. Accounts less than 7 days old are flagged as **NEW ACCOUNT** on join.",
+        ],
+    ),
     (
         "1.15.0",
         "22 Dec 2026",
@@ -11388,6 +11405,465 @@ async def welcome_ready():
         f"#{channel.name}" if channel is not None else "NOT FOUND (no welcome will be posted)",
         "found" if WELCOME_THUMBNAIL_FILE.is_file() and WELCOME_FOOTER_FILE.is_file() else "MISSING (welcome will have no pictures)",
     )
+
+
+# --------------------------------------------------------------------------
+# Member logs  (take over from Carl-bot Logging)
+#
+# Three plain log posts, made to look like Carl-bot's:
+#   * Member joined  -> MEMBER_LOG_CHANNEL_ID   (green)   "<mention> 202nd to join", "created 4 years, 2 months and 4 days ago";
+#                                                         an account under MEMBERLOG_NEW_ACCOUNT_DAYS old gets "NEW ACCOUNT" warnings
+#   * Member left    -> MEMBER_LOG_CHANNEL_ID   (yellow)  "<mention> joined 1 month, 3 days and 23 hours ago" and their roles
+#   * Role added / Role removed -> MOD_LOG_CHANNEL_ID (blue), one post per role, for EVERY change whoever made it (a
+#                                  moderator, a bot, Poss Bot itself) because it reads the change from Discord's member update
+# The member's ID is in the footer of all of them, as Carl-bot has it ("ID: 1031221033925095434 | 20/12/2026, 23:35").
+# The footer date is plain text in UK time, as Carl-bot writes it (the same for every reader).
+#
+# Only the server that owns the log channel is logged (joins in the test server are ignored). Needs the Server Members Intent
+# (already on) and Send Messages + Embed Links in both channels. A role change made while the bot was off can't be seen.
+# Turn Carl-bot's logging for these events off, or each one is posted twice.
+# --------------------------------------------------------------------------
+
+MEMBER_LOG_CHANNEL_ID = 1439765144510005408
+MEMBERLOG_JOIN_COLOUR = 0x7BDCB1
+MEMBERLOG_LEAVE_COLOUR = 0xFDF3B6
+MEMBERLOG_ROLE_COLOUR = 0x5185EA
+MEMBERLOG_NEW_ACCOUNT_DAYS = 7      # an account younger than this gets the NEW ACCOUNT warning when it joins
+_MEMBERLOG_MAX_ROLE_POSTS = 15      # the most role posts made for one change (a safety limit)
+_MEMBERLOG_ROLES_TEXT_MAX = 3000    # the longest the roles list on a leave post may be
+_memberlog_tz_cache: List[Any] = []
+
+
+def _memberlog_tz() -> Any:
+    """UK time (Europe/London), or UTC if the host has no time-zone data (then the log says so once)."""
+    if not _memberlog_tz_cache:
+        try:
+            from zoneinfo import ZoneInfo
+            _memberlog_tz_cache.append(ZoneInfo("Europe/London"))
+        except Exception:
+            log.warning("Member logs: no time-zone data for Europe/London on this host, so times are shown in UTC (add the tzdata package)")
+            _memberlog_tz_cache.append(timezone.utc)
+    return _memberlog_tz_cache[0]
+
+
+def _memberlog_date(when: datetime) -> str:
+    """'20/12/2026, 23:35' in UK time."""
+    return when.astimezone(_memberlog_tz()).strftime("%d/%m/%Y, %H:%M")
+
+
+def _memberlog_add_months(moment: datetime, months: int) -> datetime:
+    import calendar
+    total = moment.year * 12 + (moment.month - 1) + months
+    year, month = divmod(total, 12)
+    month += 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+def _memberlog_age(start: datetime, now: datetime) -> str:
+    """How long from start to now in Carl-bot's style: '4 years, 2 months and 4 days', '1 month, 3 days and 23 hours',
+    '14 minutes'. The three biggest units that are not zero; seconds only when it is under a minute."""
+    if now < start:
+        now = start
+    total_months = (now.year - start.year) * 12 + now.month - start.month
+    if _memberlog_add_months(start, total_months) > now:
+        total_months -= 1
+    anchor = _memberlog_add_months(start, total_months)
+    rest = now - anchor
+    years, months = divmod(total_months, 12)
+    hours, remainder = divmod(rest.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    units = [(years, "year"), (months, "month"), (rest.days, "day"), (hours, "hour"), (minutes, "minute")]
+    parts = [f"{n} {name}{'' if n == 1 else 's'}" for n, name in units if n][:3]
+    if not parts:
+        return f"{seconds} second{'' if seconds == 1 else 's'}"
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _memberlog_footer(user_id: int, when: datetime) -> str:
+    return f"ID: {user_id} | {_memberlog_date(when)}"
+
+
+def _memberlog_join_embed(member: Any, count: int, now: datetime) -> discord.Embed:
+    age = _memberlog_age(member.created_at, now)
+    if now - member.created_at < timedelta(days=MEMBERLOG_NEW_ACCOUNT_DAYS):
+        second = f"\u26A0\uFE0F **NEW ACCOUNT** created {age} ago\u26A0\uFE0F"
+    else:
+        second = f"created {age} ago"
+    embed = discord.Embed(
+        title="Member joined",
+        description=f"{member.mention} {_welcome_ordinal(count)} to join\n{second}",
+        colour=discord.Colour(MEMBERLOG_JOIN_COLOUR),
+    )
+    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
+    embed.set_footer(text=_memberlog_footer(member.id, now))
+    return embed
+
+
+def _memberlog_leave_embed(user: Any, now: datetime) -> discord.Embed:
+    """user is a Member when the bot still had them cached (then their join date and roles are known), else a User."""
+    lines = []
+    joined = getattr(user, "joined_at", None)
+    if joined is not None:
+        lines.append(f"{user.mention} joined {_memberlog_age(joined, now)} ago")
+    else:
+        lines.append(f"{user.mention} left the server")
+    roles = getattr(user, "roles", None)
+    if roles is not None:
+        mentions = [f"<@&{role.id}>" for role in sorted(roles, key=lambda r: r.id) if not role.is_default()]
+        text = " ".join(mentions) if mentions else "none"
+        if len(text) > _MEMBERLOG_ROLES_TEXT_MAX:
+            cut = text[:_MEMBERLOG_ROLES_TEXT_MAX].rsplit(" ", 1)[0]
+            text = f"{cut} \u2026and {len(mentions) - len(cut.split())} more"
+        lines.append(f"**Roles:** {text}")
+    embed = discord.Embed(title="Member left", description="\n".join(lines), colour=discord.Colour(MEMBERLOG_LEAVE_COLOUR))
+    embed.set_author(name=user.name, icon_url=user.display_avatar.url)
+    embed.set_footer(text=_memberlog_footer(user.id, now))
+    return embed
+
+
+def _memberlog_role_embed(member: Any, role: Any, added: bool, now: datetime) -> discord.Embed:
+    embed = discord.Embed(
+        title="Role added" if added else "Role removed", description=f"<@&{role.id}>", colour=discord.Colour(MEMBERLOG_ROLE_COLOUR),
+    )
+    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
+    embed.set_footer(text=_memberlog_footer(member.id, now))
+    return embed
+
+
+async def _memberlog_send(channel_id: int, guild_id: int, embed: discord.Embed) -> None:
+    """Post to a log channel, but only if that channel belongs to the server the event came from."""
+    channel = bot.get_channel(channel_id)
+    if channel is None or getattr(channel, "guild", None) is None or channel.guild.id != guild_id:
+        return
+    await asyncio.wait_for(
+        channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none()),
+        timeout=_SEND_TIMEOUT,
+    )
+
+
+_memberlog_ready = False
+
+
+@bot.listen("on_ready")
+async def memberlog_ready():
+    """One console line saying where the member logs go (on_ready fires again after a reconnect, so only the first is logged)."""
+    global _memberlog_ready
+    if _memberlog_ready:
+        return
+    _memberlog_ready = True
+    log.info("Member logs: ready (joins and leaves -> %s, role changes -> %s)", MEMBER_LOG_CHANNEL_ID, MOD_LOG_CHANNEL_ID)
+
+
+@bot.listen("on_member_join")
+async def memberlog_join(member: discord.Member):
+    try:
+        await _memberlog_send(
+            MEMBER_LOG_CHANNEL_ID, member.guild.id,
+            _memberlog_join_embed(member, member.guild.member_count or len(member.guild.members), _utcnow()),
+        )
+    except Exception:
+        log.exception("Member logs: could not log the join of %s", getattr(member, "id", "?"))
+
+
+@bot.listen("on_raw_member_remove")
+async def memberlog_leave(payload: discord.RawMemberRemoveEvent):
+    try:
+        await _memberlog_send(MEMBER_LOG_CHANNEL_ID, payload.guild_id, _memberlog_leave_embed(payload.user, _utcnow()))
+    except Exception:
+        log.exception("Member logs: could not log a member leaving")
+
+
+@bot.listen("on_member_update")
+async def memberlog_roles(before: discord.Member, after: discord.Member):
+    try:
+        old_ids = {role.id for role in before.roles}
+        new_ids = {role.id for role in after.roles}
+        if old_ids == new_ids:
+            return
+        changes = [(role, False) for role in before.roles if role.id not in new_ids]
+        changes += [(role, True) for role in after.roles if role.id not in old_ids]
+        changes = [(role, added) for role, added in changes if not role.is_default()]
+        if len(changes) > _MEMBERLOG_MAX_ROLE_POSTS:
+            log.warning("Member logs: %d role changes at once for %s; only the first %d are posted", len(changes), after.id, _MEMBERLOG_MAX_ROLE_POSTS)
+            changes = changes[:_MEMBERLOG_MAX_ROLE_POSTS]
+        now = _utcnow()
+        for role, added in changes:
+            try:
+                await _memberlog_send(MOD_LOG_CHANNEL_ID, after.guild.id, _memberlog_role_embed(after, role, added, now))
+            except Exception:
+                log.exception("Member logs: could not log a role change for %s", after.id)
+    except Exception:
+        log.exception("Member logs: could not read a role change")
+
+
+# --------------------------------------------------------------------------
+# Server logs  (take over more of Carl-bot Logging, from Discord's audit log)
+#
+# Posts to the mod-log channel (MOD_LOG_CHANNEL_ID), one embed per event, with who did it:
+#   Channel created / deleted      Category created / deleted
+#   Role created / updated / deleted   (an update lists the name, colour and permission changes)
+#   Server updated                 (name, icon, banner, verification level and so on)
+#   Emoji created / renamed / deleted
+#   Member timed out / Member timeout removed
+#   Nickname changed / Username changed / Display name changed
+# Bans and unbans are NOT logged here (the mod log already has them), and neither are channel updates, threads or avatar changes.
+# The ID in the footer is the thing that changed (role, channel, emoji, server or member), with the date in UK time, as Carl-bot does.
+# Audit-log events need the View Audit Log permission (Administrator has it). Only the server that owns the mod-log channel is logged.
+# A timeout that simply runs out has no audit entry, so it isn't posted. A nickname the member changes themselves is posted too.
+# Turn Carl-bot's logging for these events off, or each one is posted twice.
+# --------------------------------------------------------------------------
+
+SRVLOG_CREATE_COLOUR = 0x7BDCB1
+SRVLOG_DELETE_COLOUR = 0xD9604F
+SRVLOG_UPDATE_COLOUR = 0x5185EA
+SRVLOG_TIMEOUT_COLOUR = 0xE8964A
+_SRVLOG_VALUE_MAX = 300
+_SRVLOG_LIST_MAX = 25
+
+_SRVLOG_LABELS = {
+    "name": "Name", "colour": "Colour", "hoist": "Shown separately", "mentionable": "Mentionable", "icon": "Icon",
+    "unicode_emoji": "Emoji", "description": "Description", "banner": "Banner", "splash": "Invite splash",
+    "discovery_splash": "Discovery splash", "owner": "Owner", "afk_channel": "AFK channel", "afk_timeout": "AFK timeout",
+    "system_channel": "System messages channel", "rules_channel": "Rules channel", "widget_channel": "Widget channel",
+    "public_updates_channel": "Updates channel", "verification_level": "Verification level",
+    "explicit_content_filter": "Explicit content filter", "default_notifications": "Default notifications",
+    "mfa_level": "2FA requirement", "vanity_url_code": "Vanity link", "preferred_locale": "Language",
+}
+_SRVLOG_ROLE_KEYS = ("name", "colour", "hoist", "mentionable", "icon", "unicode_emoji")
+_SRVLOG_GUILD_KEYS = (
+    "name", "description", "icon", "banner", "splash", "discovery_splash", "owner", "afk_channel", "afk_timeout",
+    "system_channel", "rules_channel", "widget_channel", "public_updates_channel", "verification_level",
+    "explicit_content_filter", "default_notifications", "mfa_level", "vanity_url_code", "preferred_locale",
+)
+_SRVLOG_ASSET_KEYS = ("icon", "banner", "splash", "discovery_splash")
+_SRVLOG_CHANNEL_KEYS = ("afk_channel", "system_channel", "rules_channel", "widget_channel", "public_updates_channel")
+
+
+def _srvlog_clip(text: Any, limit: int = _SRVLOG_VALUE_MAX) -> str:
+    text = str(text)
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def _srvlog_changes(entry) -> Dict[str, Tuple[Any, Any]]:
+    """{field: (before, after)} for an audit-log entry; a field that was not part of the change is None on that side."""
+    out: Dict[str, List[Any]] = {}
+    for key, value in entry.changes.before:
+        out.setdefault(key, [None, None])[0] = value
+    for key, value in entry.changes.after:
+        out.setdefault(key, [None, None])[1] = value
+    return {key: (pair[0], pair[1]) for key, pair in out.items()}
+
+
+def _srvlog_value(key: str, value: Any) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if key == "colour" and hasattr(value, "value"):
+        return f"#{value.value:06X}" if value.value else "default"
+    if key == "afk_timeout" and isinstance(value, int):
+        return f"{value // 60} minutes" if value % 60 == 0 else f"{value} seconds"
+    if key in _SRVLOG_CHANNEL_KEYS:
+        return f"<#{value.id}>" if getattr(value, "id", None) else str(value)
+    if key == "owner":
+        return f"<@{value.id}>" if getattr(value, "id", None) else str(value)
+    if key == "vanity_url_code":
+        return f"discord.gg/{value}"
+    if hasattr(value, "name") and hasattr(value, "value") and not isinstance(value, str):  # an enum such as VerificationLevel
+        return str(value.name).replace("_", " ")
+    return _srvlog_clip(value)
+
+
+def _srvlog_permission_lines(old: Any, new: Any) -> List[str]:
+    old = old if isinstance(old, discord.Permissions) else discord.Permissions.none()
+    new = new if isinstance(new, discord.Permissions) else discord.Permissions.none()
+    pretty = lambda name: name.replace("_", " ").title()
+    gained = [pretty(n) for n, v in new if v and not getattr(old, n, False)]
+    lost = [pretty(n) for n, v in old if v and not getattr(new, n, False)]
+    lines: List[str] = []
+    for label, names in (("Permissions added", gained), ("Permissions removed", lost)):
+        if names:
+            extra = f" \u2026and {len(names) - _SRVLOG_LIST_MAX} more" if len(names) > _SRVLOG_LIST_MAX else ""
+            lines.append(f"**{label}:** {', '.join(names[:_SRVLOG_LIST_MAX])}{extra}")
+    return lines
+
+
+def _srvlog_change_lines(changes: Dict[str, Tuple[Any, Any]], keys: Tuple[str, ...], with_permissions: bool = False) -> List[str]:
+    lines: List[str] = []
+    for key in keys:
+        if key not in changes:
+            continue
+        old, new = changes[key]
+        label = _SRVLOG_LABELS.get(key, key.replace("_", " ").capitalize())
+        if key in _SRVLOG_ASSET_KEYS:
+            lines.append(f"**{label}:** {'removed' if new is None else 'changed'}")
+        else:
+            lines.append(f"**{label}:** {_srvlog_value(key, old)} \u2192 {_srvlog_value(key, new)}")
+    if with_permissions and "permissions" in changes:
+        lines += _srvlog_permission_lines(*changes["permissions"])
+    return lines
+
+
+def _srvlog_kind(value: Any) -> str:
+    return str(getattr(value, "name", value) or "").replace("_", " ")
+
+
+def _srvlog_by(entry) -> str:
+    user_id = getattr(entry, "user_id", None) or getattr(getattr(entry, "user", None), "id", None)
+    return f"<@{user_id}>" if user_id else "Unknown"
+
+
+def _srvlog_embed(title: str, colour: int, lines: List[str], target_id: Any, when: datetime) -> discord.Embed:
+    description = "\n".join(lines)
+    if len(description) > 4000:
+        description = description[:3999] + "\u2026"
+    embed = discord.Embed(title=title, description=description, colour=colour)
+    embed.set_footer(text=f"ID: {target_id} | {_memberlog_date(when)}")
+    return embed
+
+
+def _srvlog_entry_embed(entry) -> Optional[discord.Embed]:
+    """The log post for one audit-log entry, or None for entries that aren't logged (or have nothing to say)."""
+    action = entry.action
+    A = discord.AuditLogAction
+    when = entry.created_at
+    target_id = getattr(entry, "target_id", None)
+    changes = _srvlog_changes(entry)
+    by = _srvlog_by(entry)
+    reason = f"**Reason:** {_srvlog_clip(entry.reason)}" if getattr(entry, "reason", None) else None
+
+    def finish(title, colour, lines, tid=None):
+        lines = [line for line in lines + [reason] if line]
+        return _srvlog_embed(title, colour, lines, tid if tid is not None else target_id, when)
+
+    if action in (A.channel_create, A.channel_delete):
+        created = action is A.channel_create
+        old, new = changes.get("name", (None, None))
+        name = new if created else old
+        kind_raw = changes.get("type", (None, None))[1 if created else 0]
+        kind = _srvlog_kind(kind_raw)
+        is_category = kind == "category"
+        noun = "Category" if is_category else "Channel"
+        if created and not is_category:
+            subject = f"<#{target_id}>"
+        else:
+            subject = f"**{'' if is_category else '#'}{_srvlog_clip(name or 'unknown')}**"
+        subject += f" ({kind})" if kind and not is_category else ""
+        return finish(f"{noun} {'created' if created else 'deleted'}", SRVLOG_CREATE_COLOUR if created else SRVLOG_DELETE_COLOUR,
+                      [subject, f"{'Created' if created else 'Deleted'} by {by}"])
+
+    if action in (A.role_create, A.role_delete):
+        created = action is A.role_create
+        old, new = changes.get("name", (None, None))
+        name = new if created else old
+        subject = f"<@&{target_id}>" if created else f"**{_srvlog_clip(name or 'unknown')}**"
+        return finish(f"Role {'created' if created else 'deleted'}", SRVLOG_CREATE_COLOUR if created else SRVLOG_DELETE_COLOUR,
+                      [subject, f"{'Created' if created else 'Deleted'} by {by}"])
+
+    if action is A.role_update:
+        body = _srvlog_change_lines(changes, _SRVLOG_ROLE_KEYS, with_permissions=True)
+        if not body:
+            return None
+        return finish("Role updated", SRVLOG_UPDATE_COLOUR, [f"<@&{target_id}>"] + body + [f"Changed by {by}"])
+
+    if action is A.guild_update:
+        body = _srvlog_change_lines(changes, _SRVLOG_GUILD_KEYS)
+        if not body:
+            return None
+        return finish("Server updated", SRVLOG_UPDATE_COLOUR, body + [f"Changed by {by}"], tid=entry.guild.id)
+
+    if action in (A.emoji_create, A.emoji_update, A.emoji_delete):
+        old, new = changes.get("name", (None, None))
+        target = getattr(entry, "target", None)
+        shown = str(target) if isinstance(target, discord.Emoji) else ""
+        if action is A.emoji_create:
+            return finish("Emoji created", SRVLOG_CREATE_COLOUR, [f"{shown} **:{new or 'unknown'}:**".strip(), f"Created by {by}"])
+        if action is A.emoji_delete:
+            return finish("Emoji deleted", SRVLOG_DELETE_COLOUR, [f"**:{old or 'unknown'}:**", f"Deleted by {by}"])
+        if old is None or new is None or old == new:
+            return None
+        return finish("Emoji renamed", SRVLOG_UPDATE_COLOUR, [f"{shown} **:{old}:** \u2192 **:{new}:**".strip(), f"Changed by {by}"])
+
+    if action is A.member_update and "timed_out_until" in changes:
+        until = changes["timed_out_until"][1]
+        member = getattr(entry, "target", None)
+        mention = f"<@{target_id}>"
+        if until is not None and until > when:
+            embed = finish("Member timed out", SRVLOG_TIMEOUT_COLOUR,
+                           [mention, f"**Until:** {_memberlog_date(until)} ({_memberlog_age(when, until)})", f"Timed out by {by}"])
+        elif until is None:
+            embed = finish("Member timeout removed", SRVLOG_CREATE_COLOUR, [mention, f"Removed by {by}"])
+        else:
+            return None
+        if getattr(member, "name", None) and getattr(member, "display_avatar", None):
+            embed.set_author(name=member.name, icon_url=member.display_avatar.url)
+        return embed
+
+    return None
+
+
+def _srvlog_nick_embed(member, before_nick: Optional[str], after_nick: Optional[str], when: datetime) -> discord.Embed:
+    show = lambda value: _srvlog_clip(value) if value else "none"
+    embed = _srvlog_embed("Nickname changed", SRVLOG_UPDATE_COLOUR,
+                          [member.mention, f"**Before:** {show(before_nick)}", f"**After:** {show(after_nick)}"], member.id, when)
+    embed.set_author(name=member.name, icon_url=member.display_avatar.url)
+    return embed
+
+
+def _srvlog_user_embed(user, title: str, before: Optional[str], after: Optional[str], when: datetime) -> discord.Embed:
+    show = lambda value: _srvlog_clip(value) if value else "none"
+    embed = _srvlog_embed(title, SRVLOG_UPDATE_COLOUR, [user.mention, f"**Before:** {show(before)}", f"**After:** {show(after)}"], user.id, when)
+    embed.set_author(name=user.name, icon_url=user.display_avatar.url)
+    return embed
+
+
+_srvlog_ready = False
+
+
+@bot.listen("on_ready")
+async def srvlog_ready():
+    global _srvlog_ready
+    if _srvlog_ready:
+        return
+    _srvlog_ready = True
+    log.info("Server logs: ready (channel, role, server, emoji, timeout and name changes -> %s)", MOD_LOG_CHANNEL_ID)
+
+
+@bot.listen("on_audit_log_entry_create")
+async def srvlog_entry(entry):
+    try:
+        embed = _srvlog_entry_embed(entry)
+        if embed is not None:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, entry.guild.id, embed)
+    except Exception:
+        log.exception("Server logs: could not log an audit-log entry")
+
+
+@bot.listen("on_member_update")
+async def srvlog_nick(before: discord.Member, after: discord.Member):
+    try:
+        if before.nick != after.nick:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, after.guild.id, _srvlog_nick_embed(after, before.nick, after.nick, _utcnow()))
+    except Exception:
+        log.exception("Server logs: could not log a nickname change for %s", getattr(after, "id", "?"))
+
+
+@bot.listen("on_user_update")
+async def srvlog_user(before: discord.User, after: discord.User):
+    try:
+        channel = bot.get_channel(MOD_LOG_CHANNEL_ID)
+        guild = getattr(channel, "guild", None)
+        if guild is None or guild.get_member(after.id) is None:
+            return  # only people in the server that owns the log channel
+        now = _utcnow()
+        if before.name != after.name:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, guild.id, _srvlog_user_embed(after, "Username changed", before.name, after.name, now))
+        if before.global_name != after.global_name:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, guild.id,
+                                  _srvlog_user_embed(after, "Display name changed", before.global_name, after.global_name, now))
+    except Exception:
+        log.exception("Server logs: could not log a name change for %s", getattr(after, "id", "?"))
 
 
 # --------------------------------------------------------------------------
