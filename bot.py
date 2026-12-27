@@ -1402,6 +1402,10 @@ intents.voice_states = True  # Needed so Member.voice is populated.
 # Bot -> Privileged Gateway Intents in the Discord Developer Portal, or the
 # bot will refuse to start.
 intents.members = True
+# PRIVILEGED INTENT: the deleted-message log needs to read message text. "Message Content Intent" must ALSO be switched on
+# under Bot -> Privileged Gateway Intents in the Discord Developer Portal, or the bot will refuse to start. Set the
+# environment variable MESSAGE_LOG to "off" to run without it (and without the deleted-message log).
+intents.message_content = os.environ.get("MESSAGE_LOG", "on").strip().lower() != "off"
 
 
 class SilenceBot(commands.Bot):
@@ -11180,8 +11184,16 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.17.0"
+BOT_VERSION = "1.18.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.18.0",
+        "27 Dec 2026",
+        [
+            "\U0001F5D1\uFE0F **Deleted messages** \u2014 Poss Bot now logs deleted messages here (who posted, where, and what it "
+            "said), replacing Carl-bot\u2019s. It keeps a short-term copy of messages for 7 days to do this.",
+        ],
+    ),
     (
         "1.17.0",
         "25 Dec 2026",
@@ -11864,6 +11876,245 @@ async def srvlog_user(before: discord.User, after: discord.User):
                                   _srvlog_user_embed(after, "Display name changed", before.global_name, after.global_name, now))
     except Exception:
         log.exception("Server logs: could not log a name change for %s", getattr(after, "id", "?"))
+
+
+# --------------------------------------------------------------------------
+# Deleted-message log  (takes over from Carl-bot Logging)
+#
+# Discord's audit log never holds what a deleted message said, so Poss Bot keeps its own short-term copy:
+#   * every message posted in the server is saved (author, channel, text, attachment links) in a small database file
+#     (message_log.db, in /data on FadeHost), and edits update the saved text;
+#   * when a message is deleted, if it is in that file it is posted to the mod-log channel, laid out like Carl-bot's
+#     ("Message deleted in #channel", the text, "Message ID: ...", footer "ID: <author id> | date"), then removed from the file;
+#   * saved messages are deleted after MSGLOG_KEEP_DAYS days. Only text and links are kept, never the files themselves.
+# Not saved or logged: messages by bots and webhooks, direct messages, and anything in the mod-log and member-log channels.
+# A message posted before this was switched on, or more than MSGLOG_KEEP_DAYS days ago, can't be shown (nothing is posted).
+# Needs the Message Content Intent switched on in the Discord Developer Portal (Bot -> Privileged Gateway Intents) AND the
+# line `intents.message_content` near the top of the file. If it is off, the bot refuses to start: either switch it on in the
+# portal, or set the environment variable MESSAGE_LOG to off to run without this log.
+# Turn Carl-bot's "Message deletion" logging off, or each deletion is posted twice.
+# --------------------------------------------------------------------------
+
+import sqlite3
+import threading
+
+MSGLOG_DB_FILE = Path(
+    os.environ.get("MSGLOG_DB_PATH")
+    or (Path("/data/message_log.db") if Path("/data").is_dir() else Path(__file__).parent / "message_log.db")
+)
+MSGLOG_KEEP_DAYS = 7
+MSGLOG_COLOUR = 0xD9604F
+_MSGLOG_MAX_TEXT = 3500
+_MSGLOG_MAX_ATTACHMENTS = 10
+_MSGLOG_MAX_BULK_POSTS = 15
+_MSGLOG_PURGE_EVERY = 3600  # seconds between clean-ups of old saved messages
+
+
+class _MessageStore:
+    """The saved messages: one small table in one database file. Every call is safe to make from any thread."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._conn: Optional[sqlite3.Connection] = None
+
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=10)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.DatabaseError:
+                pass  # some disks refuse WAL; the default mode is fine
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL, author_id INTEGER NOT NULL,"
+                " author_name TEXT NOT NULL, avatar_url TEXT NOT NULL, content TEXT NOT NULL, attachments TEXT NOT NULL, saved REAL NOT NULL)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS messages_saved ON messages (saved)")
+            conn.commit()
+            self._conn = conn
+        return self._conn
+
+    def save(self, message_id: int, channel_id: int, author_id: int, author_name: str, avatar_url: str, content: str, attachments: List[str]) -> None:
+        with self._lock:
+            db = self._db()
+            db.execute(
+                "INSERT OR REPLACE INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (message_id, channel_id, author_id, author_name, avatar_url, content, json.dumps(attachments), time.time()),
+            )
+            db.commit()
+
+    def edit(self, message_id: int, content: str) -> None:
+        with self._lock:
+            db = self._db()
+            db.execute("UPDATE messages SET content = ? WHERE id = ?", (content, message_id))
+            db.commit()
+
+    def take(self, message_ids: List[int]) -> List[Dict[str, Any]]:
+        """Remove these messages from the file and return the ones that were in it (oldest first)."""
+        found: List[Dict[str, Any]] = []
+        with self._lock:
+            db = self._db()
+            for start in range(0, len(message_ids), 400):
+                chunk = message_ids[start:start + 400]
+                marks = ",".join("?" * len(chunk))
+                rows = db.execute(
+                    f"SELECT id, channel_id, author_id, author_name, avatar_url, content, attachments FROM messages WHERE id IN ({marks})", chunk
+                ).fetchall()
+                db.execute(f"DELETE FROM messages WHERE id IN ({marks})", chunk)
+                for row in rows:
+                    try:
+                        files = json.loads(row[6])
+                    except Exception:
+                        files = []
+                    found.append({"id": row[0], "channel_id": row[1], "author_id": row[2], "author_name": row[3],
+                                  "avatar_url": row[4], "content": row[5], "attachments": files})
+            db.commit()
+        return sorted(found, key=lambda item: item["id"])
+
+    def purge(self, older_than_days: float) -> int:
+        with self._lock:
+            db = self._db()
+            cursor = db.execute("DELETE FROM messages WHERE saved < ?", (time.time() - older_than_days * 86400,))
+            db.commit()
+            return cursor.rowcount
+
+
+_msglog_store_obj: Optional[_MessageStore] = None
+_msglog_last_purge = 0.0
+
+
+def _msglog_store() -> _MessageStore:
+    global _msglog_store_obj
+    if _msglog_store_obj is None:
+        _msglog_store_obj = _MessageStore(MSGLOG_DB_FILE)
+    return _msglog_store_obj
+
+
+def _msglog_enabled() -> bool:
+    return bool(getattr(bot.intents, "message_content", False))
+
+
+def _msglog_guild_id() -> Optional[int]:
+    """The server that owns the mod-log channel; only its messages are saved."""
+    channel = bot.get_channel(MOD_LOG_CHANNEL_ID)
+    guild = getattr(channel, "guild", None)
+    return guild.id if guild is not None else None
+
+
+def _msglog_wanted(guild_id: Optional[int], channel_id: int) -> bool:
+    return guild_id is not None and guild_id == _msglog_guild_id() and channel_id not in (MOD_LOG_CHANNEL_ID, MEMBER_LOG_CHANNEL_ID)
+
+
+def _msglog_embed(item: Dict[str, Any], channel_name: Optional[str], when: datetime) -> discord.Embed:
+    text = item["content"]
+    if len(text) > _MSGLOG_MAX_TEXT:
+        text = text[:_MSGLOG_MAX_TEXT - 1] + "\u2026"
+    files = item["attachments"][:_MSGLOG_MAX_ATTACHMENTS]
+    lines: List[str] = [text] if text else ([] if files else ["*(no text)*"])
+    lines += files
+    if len(item["attachments"]) > len(files):
+        lines.append(f"\u2026and {len(item['attachments']) - len(files)} more files")
+    lines += ["", f"Message ID: {item['id']}"]
+    title = f"Message deleted in #{channel_name}" if channel_name else "Message deleted"
+    embed = discord.Embed(title=_srvlog_clip(title, 250), description="\n".join(lines), colour=MSGLOG_COLOUR)
+    embed.set_author(name=item["author_name"], icon_url=item["avatar_url"])
+    embed.set_footer(text=f"ID: {item['author_id']} | {_memberlog_date(when)}")
+    return embed
+
+
+async def _msglog_purge_if_due(force: bool = False) -> None:
+    global _msglog_last_purge
+    if not force and time.time() - _msglog_last_purge < _MSGLOG_PURGE_EVERY:
+        return
+    _msglog_last_purge = time.time()
+    removed = await asyncio.to_thread(_msglog_store().purge, MSGLOG_KEEP_DAYS)
+    if removed:
+        log.info("Message log: removed %d saved messages older than %d days", removed, MSGLOG_KEEP_DAYS)
+
+
+async def _msglog_post_deleted(guild_id: int, message_ids: List[int]) -> None:
+    items = await asyncio.to_thread(_msglog_store().take, message_ids)
+    now = _utcnow()
+    for item in items[:_MSGLOG_MAX_BULK_POSTS]:
+        channel = bot.get_channel(item["channel_id"])
+        try:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, guild_id, _msglog_embed(item, getattr(channel, "name", None), now))
+        except Exception:
+            log.exception("Message log: could not post a deleted message")
+    if len(items) > _MSGLOG_MAX_BULK_POSTS:
+        extra = discord.Embed(title="Messages deleted", description=f"\u2026and {len(items) - _MSGLOG_MAX_BULK_POSTS} more deleted at the same time.", colour=MSGLOG_COLOUR)
+        extra.set_footer(text=_memberlog_date(now))
+        try:
+            await _memberlog_send(MOD_LOG_CHANNEL_ID, guild_id, extra)
+        except Exception:
+            log.exception("Message log: could not post the bulk-delete note")
+
+
+_msglog_ready = False
+
+
+@bot.listen("on_ready")
+async def msglog_ready():
+    global _msglog_ready
+    if _msglog_ready:
+        return
+    _msglog_ready = True
+    if not _msglog_enabled():
+        log.info("Message log: OFF (the Message Content intent is not enabled, MESSAGE_LOG=off)")
+        return
+    try:
+        await _msglog_purge_if_due(force=True)
+        log.info("Message log: ready (deleted messages -> %s, kept %d days, file %s)", MOD_LOG_CHANNEL_ID, MSGLOG_KEEP_DAYS, MSGLOG_DB_FILE)
+    except Exception:
+        log.exception("Message log: could not open %s; deleted messages will not be logged", MSGLOG_DB_FILE)
+
+
+@bot.listen("on_message")
+async def msglog_save(message: discord.Message):
+    try:
+        if not _msglog_enabled() or message.guild is None or message.author.bot or message.webhook_id is not None:
+            return
+        if not _msglog_wanted(message.guild.id, message.channel.id):
+            return
+        await asyncio.to_thread(
+            _msglog_store().save, message.id, message.channel.id, message.author.id, message.author.name,
+            message.author.display_avatar.url, message.content or "", [a.url for a in message.attachments],
+        )
+        await _msglog_purge_if_due()
+    except Exception:
+        log.exception("Message log: could not save a message")
+
+
+@bot.listen("on_raw_message_edit")
+async def msglog_edit(payload: discord.RawMessageUpdateEvent):
+    try:
+        content = payload.data.get("content")
+        if not _msglog_enabled() or content is None or not _msglog_wanted(payload.guild_id, payload.channel_id):
+            return
+        await asyncio.to_thread(_msglog_store().edit, payload.message_id, content)
+    except Exception:
+        log.exception("Message log: could not save an edit")
+
+
+@bot.listen("on_raw_message_delete")
+async def msglog_delete(payload: discord.RawMessageDeleteEvent):
+    try:
+        if not _msglog_enabled() or not _msglog_wanted(payload.guild_id, payload.channel_id):
+            return
+        await _msglog_post_deleted(payload.guild_id, [payload.message_id])
+    except Exception:
+        log.exception("Message log: could not log a deleted message")
+
+
+@bot.listen("on_raw_bulk_message_delete")
+async def msglog_bulk_delete(payload: discord.RawBulkMessageDeleteEvent):
+    try:
+        if not _msglog_enabled() or not _msglog_wanted(payload.guild_id, payload.channel_id):
+            return
+        await _msglog_post_deleted(payload.guild_id, list(payload.message_ids))
+    except Exception:
+        log.exception("Message log: could not log deleted messages")
 
 
 # --------------------------------------------------------------------------
