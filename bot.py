@@ -10329,10 +10329,12 @@ async def announce_command(interaction: discord.Interaction):
 # --------------------------------------------------------------------------
 # /remind and /blacklist  (voice reminders)
 #
-# /remind <time> <reminder>   Someone who is in a voice channel says how long to wait (1 minute to 5 hours) and what
-#                             to be reminded about (at most 100 characters). When the time is up, the bot joins the
-#                             voice channel that person is in, says "Reminding <name>: <reminder>" out loud, and
-#                             leaves. The voice is made by Azure Text-to-Speech. When a reminder is set, the bot posts
+# /remind                     Someone who is in a voice channel types /remind and a box opens: a template (Custom, Buy
+#                             siege, Buy potions ...), how long to wait (5 minutes to 5 hours) and, for Custom, what to be
+#                             reminded about (at most 100 characters). When the time is up, the bot joins the voice
+#                             channel that person is in and says "Reminding <name>: <reminder>" (a template is said as
+#                             "Reminding <name> to buy siege"). It then STAYS in that channel and leaves only when the
+#                             last person has left it (a later reminder for someone in another channel moves it there). The voice is made by Azure Text-to-Speech. When a reminder is set, the bot posts
 #                             a public embed in the channel (so staff can see how /remind is used); when the reminder
 #                             goes off, that embed is edited to show what happened (spoken, sent by DM, missed ...).
 # /blacklist [user]           Needs Mute Members. Blocks a person from /remind (or unblocks them if they were already
@@ -10799,8 +10801,39 @@ async def _remind_wait_encrypted(voice_client: Any) -> None:
     )
 
 
+async def _remind_join(channel: Any) -> Any:
+    """The voice connection to speak in: the one the bot already has in this server (moved to `channel` if it is somewhere
+    else), otherwise a new one. The bot stays connected between reminders; see _remind_leave_if_empty."""
+    guild = channel.guild
+    client = guild.voice_client
+    if client is not None and client.is_connected():
+        if getattr(client.channel, "id", None) != channel.id:
+            await asyncio.wait_for(client.move_to(channel), 20)
+        return client
+    if client is not None:  # a connection that has died; clear it away before joining again
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(client.disconnect(force=True), 10)
+    return await asyncio.wait_for(channel.connect(timeout=20, self_deaf=True), 30)
+
+
+async def _remind_leave_if_empty(guild: Any) -> None:
+    """Leave the voice channel if nobody but bots is left in it. Never raises."""
+    client = guild.voice_client
+    if client is None:
+        return
+    try:
+        members = getattr(getattr(client, "channel", None), "members", None)
+        if members is None or any(not getattr(member, "bot", False) for member in members):
+            return
+        log.info("Voice reminders: leaving %s, nobody is left in it", getattr(client.channel, "name", "the voice channel"))
+        await asyncio.wait_for(client.disconnect(force=True), 10)
+    except Exception:
+        log.exception("Could not leave the voice channel cleanly")
+
+
 async def _remind_say_inner(channel: Any, sentence: str) -> str:
-    """Join `channel`, say `sentence`, leave. Returns "" if it was spoken, otherwise a short reason why not."""
+    """Join `channel` (or use the connection already there), say `sentence` and stay. Returns "" if it was spoken, otherwise a
+    short reason why not (the connection is then dropped, so the next reminder starts afresh)."""
     import io
 
     problem = _remind_voice_problem()
@@ -10815,10 +10848,9 @@ async def _remind_say_inner(channel: Any, sentence: str) -> str:
     except RuntimeError as exc:
         return str(exc)
     voice_client = None
+    spoken = False
     try:
-        if guild.voice_client is not None:  # left over from something else; only one connection per server is possible
-            await guild.voice_client.disconnect(force=True)
-        voice_client = await asyncio.wait_for(channel.connect(timeout=20, reconnect=False, self_deaf=True), 30)
+        voice_client = await _remind_join(channel)
         await _remind_wait_encrypted(voice_client)
         loop = asyncio.get_running_loop()
         finished: "asyncio.Future[Any]" = loop.create_future()
@@ -10832,6 +10864,7 @@ async def _remind_say_inner(channel: Any, sentence: str) -> str:
         if error is not None:
             log.error("Voice playback failed: %r", error)
             return "playing the audio failed"
+        spoken = True
         return ""
     except asyncio.TimeoutError:
         return "joining or speaking in the voice channel timed out"
@@ -10840,14 +10873,17 @@ async def _remind_say_inner(channel: Any, sentence: str) -> str:
         return f"the voice connection failed ({type(exc).__name__})"
     finally:
         if voice_client is not None:
-            try:
-                await asyncio.wait_for(voice_client.disconnect(force=True), 10)
-            except Exception:
-                log.exception("Could not leave the voice channel cleanly")
+            if spoken:
+                await _remind_leave_if_empty(guild)  # stays unless the person has already left
+            else:
+                try:
+                    await asyncio.wait_for(voice_client.disconnect(force=True), 10)
+                except Exception:
+                    log.exception("Could not leave the voice channel cleanly")
 
 
 async def _remind_say(channel: Any, sentence: str) -> str:
-    """Join `channel`, say `sentence`, leave. Returns "" if it was spoken, otherwise a short reason why not."""
+    """Join `channel` (or use the connection already there), say `sentence` and stay. Returns "" if it was spoken, otherwise a short reason why not."""
     with _remind_debug_logging():
         return await _remind_say_inner(channel, sentence)
 
@@ -10878,9 +10914,8 @@ _REMIND_STATUS = {  # what happened -> (side-bar colour, text for the Status fie
 def _remind_embed(record: dict, status: Optional[str] = None) -> discord.Embed:
     """The public embed for a reminder: blue while it waits, then coloured by what happened (`status`)."""
     colour, template = _REMIND_STATUS[status] if status else (_REMIND_BLUE, "")
-    embed = discord.Embed(
-        description=f"\u23F0 \u201C{discord.utils.escape_markdown(record['text'])}\u201D", colour=discord.Colour(colour)
-    )
+    shown = record["text"][:1].upper() + record["text"][1:] if record.get("to") else record["text"]  # "Buy siege"
+    embed = discord.Embed(description=f"\u23F0 \u201C{discord.utils.escape_markdown(shown)}\u201D", colour=discord.Colour(colour))
     embed.set_author(name=record.get("name") or "Someone", icon_url=record.get("avatar") or None)
     embed.add_field(name="Where", value=f"<#{record['voice_id']}>" if record.get("voice_id") else "Voice channel", inline=True)
     if status:
@@ -10917,7 +10952,8 @@ async def _remind_speak(record: dict) -> str:
     if not isinstance(channel, discord.VoiceChannel):
         sent = await _remind_dm(member, f"\u23F0 Reminder: {text}\n(You weren't in a voice channel when it was due, so I couldn't read it out.)")
         return "dm" if sent else "failed"
-    problem = await _remind_say(channel, f"Reminding {_remind_name(member.display_name)}: {text}")
+    joiner = " to " if record.get("to") else ": "  # a template is said as "Reminding Brandon to buy siege"
+    problem = await _remind_say(channel, f"Reminding {_remind_name(member.display_name)}{joiner}{text}")
     if not problem:
         return "spoken"
     log.warning("/remind: could not speak reminder %s: %s", record["id"], problem)
@@ -11021,14 +11057,8 @@ async def remind_ready():
 
 
 # --- the commands -----------------------------------------------------------------------------------------------
-@bot.tree.command(name="remind", description="Poss Bot joins your voice channel later and reads out a reminder.")
-@app_commands.describe(
-    when="How long from now: 5m, 90m, 2h or 1h30m (from 1 minute to 5 hours).",
-    reminder=f"What to be reminded about (at most {REMIND_MAX_CHARS} characters).",
-)
-@app_commands.rename(when="time")
-@app_commands.guild_only()
-async def remind_command(interaction: discord.Interaction, when: str, reminder: app_commands.Range[str, 1, REMIND_MAX_CHARS]):
+async def _remind_run(interaction: discord.Interaction, when: str, reminder: str, templated: bool = False) -> None:
+    """Check and save one reminder asked for in the box (`when` such as "5m", `reminder` the words to say), and post the public embed."""
     none = discord.AllowedMentions.none()
 
     async def say(message: str, public: bool = False) -> None:
@@ -11077,6 +11107,8 @@ async def remind_command(interaction: discord.Interaction, when: str, reminder: 
         "id": secrets.token_hex(4), "guild_id": guild.id, "user_id": member.id, "text": text, "due": now + seconds, "created": now,
         "name": _remind_name(member.display_name), "avatar": str(member.display_avatar.url), "voice_id": channel.id,
     }
+    if templated:
+        record["to"] = True
     try:
         result = await _remind_store.add_checked(record, REMIND_MAX_PENDING)
     except OSError:
@@ -11096,6 +11128,116 @@ async def remind_command(interaction: discord.Interaction, when: str, reminder: 
         await _remind_store.attach_message(record["id"], sent.channel.id, sent.id)
     except Exception:
         log.warning("/remind: could not remember the public message for reminder %s; it won't be updated later", record["id"])
+
+
+# The box that /remind opens. A template is said as "Reminding <name> to <phrase>". To add a template, add a line to
+# REMIND_TEMPLATES: (a short id, what the drop-down shows, what is said after "to"). At most 24 (Custom is the 25th option).
+REMIND_TEMPLATES: List[Tuple[str, str, str]] = [
+    ("siege", "Buy siege", "buy siege"),
+    ("potions", "Buy potions", "buy potions"),
+    ("builds", "Swap builds", "swap builds"),
+    ("gear", "Make gear", "make gear"),
+    ("enchant", "Make an enchantment", "make an enchantment"),
+    ("mundus", "Swap Mundus Stones", "swap Mundus Stones"),
+]
+# (what the drop-down shows, the time as /remind has always read it). At most 25.
+REMIND_DURATIONS: List[Tuple[str, str]] = [
+    ("1 minute", "1m"), ("2 minutes", "2m"), ("3 minutes", "3m"), ("5 minutes", "5m"), ("10 minutes", "10m"), ("15 minutes", "15m"),
+    ("20 minutes", "20m"), ("25 minutes", "25m"), ("30 minutes", "30m"), ("45 minutes", "45m"),
+    ("1 hour", "1h"), ("1 hour 15 minutes", "1h15m"), ("1 hour 30 minutes", "1h30m"), ("1 hour 45 minutes", "1h45m"),
+    ("2 hours", "2h"), ("2 hours 30 minutes", "2h30m"), ("3 hours", "3h"), ("3 hours 30 minutes", "3h30m"),
+    ("4 hours", "4h"), ("4 hours 30 minutes", "4h30m"), ("5 hours", "5h"),
+]
+REMIND_TEMPLATE_NOTE = "-# Want more templates? Submit your ideas to Poss."
+
+
+class _RemindBox(discord.ui.Modal, title="Set a voice reminder"):
+    def __init__(self) -> None:
+        super().__init__()
+        self.template = discord.ui.Select(
+            options=[discord.SelectOption(label="Custom", value="custom", default=True)]
+            + [discord.SelectOption(label=label, value=key) for key, label, _phrase in REMIND_TEMPLATES],
+        )
+        self.duration = discord.ui.Select(
+            placeholder="Choose how long to wait",
+            options=[discord.SelectOption(label=label, value=value) for label, value in REMIND_DURATIONS],
+        )
+        self.words = discord.ui.TextInput(
+            style=discord.TextStyle.short, placeholder="Type here if you chose Custom", required=False, max_length=REMIND_MAX_CHARS,
+        )
+        self.add_item(discord.ui.Label(text="Reminder type", description="Custom = write your own below. Or pick a ready-made template.", component=self.template))
+        self.add_item(discord.ui.Label(text="How long from now?", component=self.duration))
+        self.add_item(discord.ui.Label(text="Your words (Custom only)", description="Leave this blank if you picked a template.", component=self.words))
+        self.add_item(discord.ui.TextDisplay(REMIND_TEMPLATE_NOTE))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        picked = self.template.values[0] if self.template.values else "custom"
+        when = self.duration.values[0] if self.duration.values else ""
+        typed = (self.words.value or "").strip()
+        phrase = next((phrase for key, _label, phrase in REMIND_TEMPLATES if key == picked), None)
+        if phrase is None:
+            if not typed:
+                await interaction.response.send_message(
+                    "Custom reminders need some words. Use `/remind` again and type what you want me to say.", ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            await _remind_run(interaction, when, typed)
+            return
+        await _remind_run(interaction, when, f"{phrase}: {typed}" if typed else phrase, templated=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        log.exception("/remind: the reminder box failed", exc_info=error)
+        with contextlib.suppress(Exception):
+            if interaction.response.is_done():
+                await interaction.followup.send("Something went wrong, so nothing was set. Please try again.", ephemeral=True)
+            else:
+                await interaction.response.send_message("Something went wrong, so nothing was set. Please try again.", ephemeral=True)
+
+
+@bot.tree.command(name="remind", description="Poss Bot joins your voice channel later and reads out a reminder.")
+@app_commands.guild_only()
+async def remind_command(interaction: discord.Interaction):
+    none = discord.AllowedMentions.none()
+    member = interaction.user
+    # The same refusals as when the box is sent in, so nobody fills it in for nothing (they are all checked again then).
+    refusal = ""
+    if interaction.guild is None or not isinstance(member, discord.Member):
+        refusal = "This command can only be used in a server."
+    elif _remind_store.is_blocked(interaction.guild.id, member.id):
+        refusal = "You've been blocked from using /remind in this server."
+    elif _remind_azure_settings()[3]:
+        log.warning("/remind was used but isn't set up: %s", _remind_azure_settings()[3])
+        refusal = "Voice reminders aren't set up yet."
+    elif not isinstance(getattr(getattr(member, "voice", None), "channel", None), discord.VoiceChannel):
+        refusal = "Join a voice channel first (Stage channels don't work), then try again."
+    else:
+        wait = REMIND_COOLDOWN - (time.monotonic() - _remind_cooldown.get((interaction.guild.id, member.id), -1e9))
+        if wait > 0:
+            refusal = f"Please wait {int(wait) + 1} more second(s) before setting another reminder."
+    if refusal:
+        await interaction.response.send_message(refusal, ephemeral=True, allowed_mentions=none)
+        return
+    await interaction.response.send_modal(_RemindBox())
+
+
+@bot.listen("on_voice_state_update")
+async def remind_voice_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    """The bot stays in a voice channel after a reminder and leaves when the last person has gone."""
+    try:
+        guild = member.guild
+        client = guild.voice_client
+        if client is None or (bot.user is not None and member.id == bot.user.id):
+            return
+        here = getattr(getattr(client, "channel", None), "id", None)
+        if here is None or here not in (getattr(before.channel, "id", None), getattr(after.channel, "id", None)):
+            return
+        lock = _remind_locks.get(guild.id)
+        if lock is not None and lock.locked():
+            return  # a reminder is being delivered; it checks again when it has finished
+        await _remind_leave_if_empty(guild)
+    except Exception:
+        log.exception("Voice reminders: could not check whether to leave the voice channel")
 
 
 @bot.tree.command(name="blacklist", description="Block someone from /remind (or unblock them). Leave user empty to see the list.")
@@ -11165,8 +11307,8 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
     """The second /commands message: the voice reminder commands (the first one is already close to Discord's limit)."""
     try:
         await interaction.followup.send(
-            "`/remind` -- Poss Bot joins your voice channel later and reads your reminder out loud "
-            "(you must be in voice; 1 minute to 5 hours; up to 100 characters). Example: `/remind 5m buy siege weapons`.\n"
+            "`/remind` -- Opens a box: pick a template (or Custom), choose 5 minutes to 5 hours, and Poss Bot reads your "
+            "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
             "`/blacklist` -- Blocks someone from /remind, or unblocks them; leave user empty to see the list. Needs Mute Members.",
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -11184,8 +11326,18 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.18.0"
+BOT_VERSION = "1.19.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.19.0",
+        "27 Dec 2026",
+        [
+            "\u23F0 **/remind overhaul** \u2014 `/remind` now opens a box: pick a template (Buy siege, Buy potions, Swap builds ...) "
+            "or Custom, then choose how long from a list. Poss Bot now stays in voice after a reminder and only leaves once "
+            "the last person has gone.",
+            "\U0001F5D1\uFE0F Deleted-message logs now show stickers, polls and forwarded messages.",
+        ],
+    ),
     (
         "1.18.0",
         "27 Dec 2026",
@@ -12006,6 +12158,23 @@ def _msglog_wanted(guild_id: Optional[int], channel_id: int) -> bool:
     return guild_id is not None and guild_id == _msglog_guild_id() and channel_id not in (MOD_LOG_CHANNEL_ID, MEMBER_LOG_CHANNEL_ID)
 
 
+def _msglog_extras(message) -> List[str]:
+    """Lines for the parts of a message that aren't text or attached files: stickers, a poll's question, a forwarded message.
+    (Custom and ordinary emoji are part of the text already.) Safe on older discord.py versions that lack some of these."""
+    lines: List[str] = []
+    for sticker in getattr(message, "stickers", None) or []:
+        lines.append(f"Sticker: [{sticker.name}]({sticker.url})")
+    poll = getattr(message, "poll", None)
+    if poll is not None:
+        lines.append(f"Poll: {poll.question}")
+    for snap in getattr(message, "message_snapshots", None) or []:
+        text = getattr(snap, "content", "") or ""
+        lines.append(f"Forwarded: {text}" if text else "Forwarded message")
+        lines += [a.url for a in getattr(snap, "attachments", None) or []]
+        lines += [f"Sticker: [{st.name}]({st.url})" for st in getattr(snap, "stickers", None) or []]
+    return lines
+
+
 def _msglog_embed(item: Dict[str, Any], channel_name: Optional[str], when: datetime) -> discord.Embed:
     text = item["content"]
     if len(text) > _MSGLOG_MAX_TEXT:
@@ -12079,7 +12248,7 @@ async def msglog_save(message: discord.Message):
             return
         await asyncio.to_thread(
             _msglog_store().save, message.id, message.channel.id, message.author.id, message.author.name,
-            message.author.display_avatar.url, message.content or "", [a.url for a in message.attachments],
+            message.author.display_avatar.url, message.content or "", [a.url for a in message.attachments] + _msglog_extras(message),
         )
         await _msglog_purge_if_due()
     except Exception:
