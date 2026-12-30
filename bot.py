@@ -13118,7 +13118,7 @@ def _maint_embed(week: str, lines: List[str], posted: datetime, statuses: Option
         parts.append((note + "\n" if note else "") + part)
     embed = discord.Embed(
         title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
-        description="\n\n".join(parts)[:4000] + "\n\n\u200b\n-# Times are shown in your local time.",
+        description="\n\n".join(parts)[:4000] + "\n\u200b\n-# Times are shown in your local time.",
         colour=MAINT_COLOUR,
     )
     embed.set_footer(text=_MAINT_FOOTER)
