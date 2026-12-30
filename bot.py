@@ -2220,6 +2220,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
         ("Everyday", (
             "`/remind` -- Opens a box: pick a template (or Custom) and a time from 1 minute to 5 hours, and Poss Bot reads your "
             "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
+            "`/roll` -- Rolls a number from 1 to 100. The highest roll loses, and the footer shows who is losing so far.\n"
             "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
             "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
             "`/fixtures` -- Posts the next 7 days of Premier League fixtures.\n"
@@ -2230,6 +2231,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
             "`/sos` -- Calls for help in Cyrodiil PvP and pings the SOS role. Shared 30-minute cooldown "
             "for the whole server -- no exceptions.\n"
             "`/roster` -- A short guide to using the roster and signing up for a group. Anyone can use it.\n"
+            "`/maintenance` -- Shows this week's Xbox maintenance schedule, and whether it is in progress or complete.\n"
             + _esom_commands_line(interaction)
         ).rstrip("\n")),
         ("Members and roles", (
@@ -11384,8 +11386,23 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.22.0"
+BOT_VERSION = "1.24.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.24.0",
+        "30 Dec 2026",
+        [
+            "\U0001F3B2 **/roll** \u2014 roll 1\u2013100 to settle a dispute. The highest roll loses, and the footer shows who is losing so far.",
+        ],
+    ),
+    (
+        "1.23.0",
+        "30 Dec 2026",
+        [
+            "\U0001F6E0\uFE0F **/maintenance** \u2014 shows this week\u2019s Xbox maintenance schedule any time, in your own time zone, "
+            "and whether it is in progress, extended or complete.",
+        ],
+    ),
     (
         "1.22.0",
         "30 Dec 2026",
@@ -12931,6 +12948,16 @@ _MAINT_TIMES = re.compile(r"([A-Za-z]+)\s+(\d{1,2})\b.*?\(\s*(\d{1,2}:\d{2})\s*U
 _MAINT_MONTHS = {m: i for i, m in enumerate(
     ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"], 1)}
 _maint_lock = asyncio.Lock()
+# The newest schedule that was posted, kept for /maintenance. It is ONE record: every new post (a new week, or an extension)
+# replaces it, so nothing old is left behind. /data/maintenance_latest.json (MAINT_LATEST_PATH).
+MAINT_LATEST_FILE = Path(
+    os.environ.get("MAINT_LATEST_PATH")
+    or (Path("/data/maintenance_latest.json") if Path("/data/").is_dir() else Path(__file__).parent / "maintenance_latest.json")
+)
+MAINT_STALE_DAYS = 8
+MAINT_COMMAND_COOLDOWN = 10
+_maint_latest_memory: Optional[dict] = None
+_maint_cooldown: Dict[int, float] = {}
 
 
 def _maint_env_id(name: str) -> int:
@@ -13004,7 +13031,47 @@ def _maint_when(detail: str, posted: datetime) -> Optional[Tuple[int, int]]:
     return int(start.timestamp()), int(end.timestamp())
 
 
-def _maint_embed(week: str, lines: List[str], posted: datetime) -> discord.Embed:
+_MAINT_STATUS_TEXT = {"progress": "\U0001F527 In progress", "complete": "\u2705 Complete"}
+
+
+def _maint_items(text: str) -> Optional[Tuple[str, List[str], List[str]]]:
+    """For /maintenance: (week, the Xbox lines, a status for each: "", "progress" or "complete"). Unlike _maint_parse this keeps
+    the completed lines. None if it isn't the weekly post."""
+    header = _MAINT_HEADER.search(text)
+    if not header:
+        return None
+    lines, statuses = [], []
+    for raw in text.splitlines():
+        line = _maint_clean(raw)
+        low = line.lower()
+        if "xbox" not in low or _MAINT_HEADER.search(line):
+            continue
+        if "complete" in low:
+            status = "complete"
+        elif "no maintenance" in low:
+            continue
+        elif re.search(r"\[\s*in[\s-]*progress", low):
+            status = "progress"
+        else:
+            status = ""
+        lines.append(_maint_tidy(line))
+        statuses.append(status)
+    return " ".join(header.group(1).split()), lines, statuses
+
+
+def _maint_week_start(week: str, posted: datetime) -> Optional[datetime]:
+    """The first day of a 'January 4'-style week label (the year taken from when it was posted)."""
+    found = re.match(r"([A-Za-z]+)\s+(\d{1,2})$", week.strip())
+    month = _MAINT_MONTHS.get(found.group(1).lower()) if found else None
+    if not found or month is None:
+        return None
+    try:
+        return datetime(posted.year + (1 if month < posted.month - 6 else 0), month, int(found.group(2)), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _maint_embed(week: str, lines: List[str], posted: datetime, statuses: Optional[List[str]] = None) -> discord.Embed:
     if not lines:
         embed = discord.Embed(
             title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
@@ -13014,13 +13081,16 @@ def _maint_embed(week: str, lines: List[str], posted: datetime) -> discord.Embed
         embed.set_footer(text=_MAINT_FOOTER)
         return embed
     parts = []
-    for line in lines:
-        note = ""
+    for index, line in enumerate(lines):
+        notes = []
         tag = _MAINT_TAG.match(line)
         if tag and tag.group(1).lower().startswith("extended"):
             note = tag.group(1)[len("extended"):].lstrip(" :-\u2013\u2014").strip()
             line = line[tag.end():]
-            note = "\u23F1\uFE0F Extended" + (f": {note}" if note else "")
+            notes.append("\u23F1\uFE0F Extended" + (f": {note}" if note else ""))
+        if statuses and index < len(statuses) and statuses[index] in _MAINT_STATUS_TEXT:
+            notes.append(_MAINT_STATUS_TEXT[statuses[index]])
+        note = " \u00b7 ".join(notes)
         label, _, detail = line.partition(":")
         if not _:
             label, detail = "", line
@@ -13061,6 +13131,39 @@ def _maint_remember(keys: List[str]) -> None:
         log.exception("Xbox maintenance: could not save its state")
 
 
+def _maint_save_latest(week: str, lines: List[str], posted: datetime, statuses: Optional[List[str]] = None) -> None:
+    """Replaces the saved schedule with this one (there is only ever one). An older week's post (say, an edit to it) never
+    replaces a newer week's."""
+    global _maint_latest_memory
+    current = _maint_load_latest()
+    if current is not None and current[0] != week and posted < current[2]:
+        return
+    record = {"week": week, "lines": lines, "status": statuses or [""] * len(lines), "posted": posted.astimezone(timezone.utc).isoformat()}
+    _maint_latest_memory = record
+    try:
+        tmp = MAINT_LATEST_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(tmp, MAINT_LATEST_FILE)
+    except Exception:
+        log.exception("Xbox maintenance: could not save the latest schedule for /maintenance")
+
+
+def _maint_load_latest() -> Optional[Tuple[str, List[str], datetime, List[str]]]:
+    record = _maint_latest_memory
+    if record is None:
+        try:
+            record = json.loads(MAINT_LATEST_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    try:
+        lines = [str(x) for x in record["lines"]]
+        statuses = [str(x) for x in record.get("status", [])] if isinstance(record.get("status"), list) else []
+        statuses = (statuses + [""] * len(lines))[:len(lines)]
+        return str(record["week"]), lines, datetime.fromisoformat(record["posted"]), statuses
+    except Exception:
+        return None
+
+
 async def _maint_handle(message: Any) -> None:
     source, target_id = _maint_env_id("MAINT_SOURCE_CHANNEL_ID"), _maint_env_id("MAINT_TARGET_CHANNEL_ID")
     if not source or not target_id or getattr(getattr(message, "channel", None), "id", None) != source:
@@ -13071,6 +13174,9 @@ async def _maint_handle(message: Any) -> None:
     if parsed is None:
         return
     week, lines, skip = parsed
+    items = _maint_items(_maint_text(message))
+    if items is not None:  # /maintenance always shows the newest state: in progress, extended, complete
+        _maint_save_latest(week, items[1], getattr(message, "created_at", None) or _utcnow(), items[2])
     if skip:
         return  # nothing but COMPLETE notices
     # One post per week; an extension (a line tagged [EXTENDED ...]) is posted again, once per distinct extension.
@@ -13081,11 +13187,12 @@ async def _maint_handle(message: Any) -> None:
         if key in seen:
             return
         _maint_remember(seen + [key])
+        posted_at = getattr(message, "created_at", None) or _utcnow()
         channel = bot.get_channel(target_id)
         if channel is None:
             log.warning("Xbox maintenance: the channel %s was not found, so nothing was posted", target_id)
             return
-        embed = _maint_embed(week, lines, getattr(message, "created_at", None) or _utcnow())
+        embed = _maint_embed(week, lines, posted_at)
         role_id = _maint_env_id("MAINT_PING_ROLE_ID") if lines else 0
         try:
             await asyncio.wait_for(channel.send(
@@ -13120,6 +13227,81 @@ async def maintenance_ready():
         if _maint_env_id("MAINT_SOURCE_CHANNEL_ID") and _maint_env_id("MAINT_TARGET_CHANNEL_ID")
         else "off (MAINT_SOURCE_CHANNEL_ID and MAINT_TARGET_CHANNEL_ID are not both set)",
     )
+
+
+@bot.tree.command(name="maintenance", description="Show this week's Xbox maintenance schedule.")
+@app_commands.guild_only()
+async def maintenance_command(interaction: discord.Interaction):
+    none = discord.AllowedMentions.none()
+    now = time.monotonic()
+    wait = MAINT_COMMAND_COOLDOWN - (now - _maint_cooldown.get(interaction.user.id, -1e9))
+    if wait > 0:
+        await interaction.response.send_message(f"Please wait {int(wait) + 1} more second(s).", ephemeral=True, allowed_mentions=none)
+        return
+    latest = _maint_load_latest()
+    if latest is None:
+        await interaction.response.send_message("No maintenance schedule has been posted yet. I'll have it after the ESO team's next weekly post.", ephemeral=True, allowed_mentions=none)
+        return
+    _maint_cooldown[interaction.user.id] = now
+    week, lines, posted, statuses = latest
+    embed = _maint_embed(week, lines, posted, statuses)
+    start = _maint_week_start(week, posted)
+    now_utc = _utcnow()
+    if (now_utc.date() >= start.date() + timedelta(days=7)) if start else (now_utc - posted).days >= MAINT_STALE_DAYS:
+        embed.description = (embed.description or "") + f"\n\n-# This is an older schedule; this week's hasn't been posted yet."
+    await interaction.response.send_message(embed=embed, allowed_mentions=none)
+
+
+# --------------------------------------------------------------------------
+# /roll: the guild's way of settling a dispute. 1-100, the highest roll loses.
+# --------------------------------------------------------------------------
+# Each channel keeps a short game in memory (nothing is written to /data, so there is nothing to clean up). The footer says who is
+# losing: the highest roll in that channel. The game is forgotten ROLL_GAME_MINUTES (60) after the channel's last roll, so the next
+# roll starts a fresh one. Someone who rolls again keeps their best (highest) roll, so re-rolling can't get them out of losing.
+ROLL_COLOUR = 0x8446C4
+ROLL_GAME_MINUTES = 60
+_roll_games: Dict[int, dict] = {}
+
+
+def _roll_now() -> float:
+    return time.monotonic()
+
+
+def _roll_forget_old(now: float) -> None:
+    """Drops every game whose last roll was more than ROLL_GAME_MINUTES ago (so memory never builds up)."""
+    for channel_id in [c for c, game in _roll_games.items() if now - game["last"] > ROLL_GAME_MINUTES * 60]:
+        del _roll_games[channel_id]
+
+
+def _roll_footer(game: dict) -> str:
+    worst = max(best for _name, best in game["rolls"].values())
+    names = [name for name, best in game["rolls"].values() if best == worst]
+    if len(names) == 1:
+        return f"{names[0]} is losing with {worst}"
+    shown = names[:3]
+    extra = len(names) - len(shown)
+    if extra > 0:
+        who = ", ".join(shown) + f" and {extra} more"
+    else:
+        who = ", ".join(shown[:-1]) + " and " + shown[-1]
+    return f"{who} are tied for losing with {worst}"
+
+
+@bot.tree.command(name="roll", description="Roll 1-100. The highest roll loses.")
+@app_commands.guild_only()
+async def roll_command(interaction: discord.Interaction):
+    number = secrets.randbelow(100) + 1
+    now = _roll_now()
+    _roll_forget_old(now)
+    channel_id = interaction.channel_id or 0
+    game = _roll_games.setdefault(channel_id, {"last": now, "rolls": {}})
+    game["last"] = now
+    name = interaction.user.display_name
+    previous = game["rolls"].get(interaction.user.id)
+    game["rolls"][interaction.user.id] = (name, max(number, previous[1]) if previous else number)
+    embed = discord.Embed(description=f"{discord.utils.escape_markdown(name)} rolls **{number}** (1-100)", colour=ROLL_COLOUR)
+    embed.set_footer(text=_roll_footer(game))
+    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
 
 # --------------------------------------------------------------------------
