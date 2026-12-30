@@ -13118,11 +13118,31 @@ def _maint_embed(week: str, lines: List[str], posted: datetime, statuses: Option
         parts.append((note + "\n" if note else "") + part)
     embed = discord.Embed(
         title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
-        description="\n\n".join(parts)[:4000] + "\n\n-# Times are shown in your local time.",
+        description="\n\n".join(parts)[:4000] + "\n\n\u200b\n-# Times are shown in your local time.",
         colour=MAINT_COLOUR,
     )
     embed.set_footer(text=_MAINT_FOOTER)
     return embed
+
+
+def _maint_key(week: str, has_lines: bool, all_lines: List[str]) -> str:
+    """The "already posted" key: the week plus its Xbox lines (see _maint_handle), or week|none."""
+    if not has_lines:
+        return week + "|none"
+    return week + "|sched|" + "|".join(sorted(" ".join(l.split()).lower() for l in all_lines))
+
+
+def _maint_migrate_keys() -> None:
+    """Versions before 30 Dec (late) saved a schedule as just "<week>|sched". If the saved latest schedule is that week's, also save it
+    under the new key, so the very same schedule is not posted a second time when its next update (IN PROGRESS...) arrives."""
+    latest = _maint_load_latest()
+    if latest is None:
+        return
+    week, lines, _posted, _status = latest
+    seen = _maint_seen()
+    new = _maint_key(week, bool(lines), lines)
+    if lines and week + "|sched" in seen and new not in seen:
+        _maint_remember(seen + [new])
 
 
 def _maint_seen() -> List[str]:
@@ -13195,8 +13215,7 @@ async def _maint_handle(message: Any) -> None:
     # it, and completed lines still count, so those updates never repost; a change to the times or wording, an [EXTENDED ...] tag, or a
     # correction does). A week posted as "none" and later given maintenance posts again, and the other way round. The plain-week keys
     # saved by older versions count as "none".
-    key_lines = sorted(" ".join(l.split()).lower() for l in (items[1] if items else lines))
-    key = week + ("|sched|" + "|".join(key_lines) if lines else "|none")
+    key = _maint_key(week, bool(lines), items[1] if items else lines)
     async with _maint_lock:
         seen = _maint_seen()
         if key in seen or (not lines and week in seen):
@@ -13236,6 +13255,10 @@ async def maintenance_on_edit(before: discord.Message, after: discord.Message):
 
 @bot.listen("on_ready")
 async def maintenance_ready():
+    try:
+        _maint_migrate_keys()
+    except Exception:
+        log.exception("Xbox maintenance: could not update its saved keys")
     log.info(
         "Xbox maintenance: %s",
         f"watching channel {_maint_env_id('MAINT_SOURCE_CHANNEL_ID')}, posting in {_maint_env_id('MAINT_TARGET_CHANNEL_ID')}"
