@@ -12979,6 +12979,18 @@ def _maint_clean(line: str) -> str:
     return line.replace("**", "").replace("__", "").strip()
 
 
+_MAINT_OTHER_PLATFORM = re.compile(r"\b(pc|mac|playstation|ps4|ps5|pts|crown\s+store|account\s+store)\b", re.IGNORECASE)
+
+
+def _maint_is_xbox(line: str) -> bool:
+    """True for a line about the Xbox megaservers: it says Xbox, or (since the ESO team started grouping the console
+    megaservers) it is a megaserver line that names no other platform, e.g. 'NA megaservers for maintenance - January 5, ...'."""
+    low = line.lower()
+    if "xbox" in low:
+        return True
+    return "megaserver" in low and not _MAINT_OTHER_PLATFORM.search(low)
+
+
 _MAINT_TAG = re.compile(r"\[([^\]]*)\]\s*")
 
 
@@ -13001,7 +13013,7 @@ def _maint_parse(text: str) -> Optional[Tuple[str, List[str], bool]]:
     lines, saw_complete = [], False
     for raw in text.splitlines():
         line = _maint_clean(raw)
-        if "xbox" not in line.lower() or _MAINT_HEADER.search(line):
+        if not _maint_is_xbox(line) or _MAINT_HEADER.search(line):
             continue
         if "complete" in line.lower():
             saw_complete = True
@@ -13044,7 +13056,7 @@ def _maint_items(text: str) -> Optional[Tuple[str, List[str], List[str]]]:
     for raw in text.splitlines():
         line = _maint_clean(raw)
         low = line.lower()
-        if "xbox" not in low or _MAINT_HEADER.search(line):
+        if not _maint_is_xbox(line) or _MAINT_HEADER.search(line):
             continue
         if "complete" in low:
             status = "complete"
@@ -13179,12 +13191,15 @@ async def _maint_handle(message: Any) -> None:
         _maint_save_latest(week, items[1], getattr(message, "created_at", None) or _utcnow(), items[2])
     if skip:
         return  # nothing but COMPLETE notices
-    # One post per week; an extension (a line tagged [EXTENDED ...]) is posted again, once per distinct extension.
-    extended = sorted(" ".join(l.split()).lower() for l in lines if _MAINT_TAG.match(l))
-    key = week + ("|extended|" + "|".join(extended) if extended else "")
+    # One post per distinct schedule: the key is the week plus the Xbox lines (status tags like IN PROGRESS / COMPLETE are not part of
+    # it, and completed lines still count, so those updates never repost; a change to the times or wording, an [EXTENDED ...] tag, or a
+    # correction does). A week posted as "none" and later given maintenance posts again, and the other way round. The plain-week keys
+    # saved by older versions count as "none".
+    key_lines = sorted(" ".join(l.split()).lower() for l in (items[1] if items else lines))
+    key = week + ("|sched|" + "|".join(key_lines) if lines else "|none")
     async with _maint_lock:
         seen = _maint_seen()
-        if key in seen:
+        if key in seen or (not lines and week in seen):
             return
         _maint_remember(seen + [key])
         posted_at = getattr(message, "created_at", None) or _utcnow()
