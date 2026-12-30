@@ -12914,8 +12914,9 @@ async def scores_command(interaction: discord.Interaction):
 # --------------------------------------------------------------------------
 # The ESO Discord's maintenance channel is an announcement channel. Following it puts a copy of each post into a channel
 # in the test server (Discord does that, not the bot). Poss Bot reads the copy, keeps only the lines that mention Xbox, and
-# posts them in the main server. A post with no Xbox line gives "No Xbox maintenance this week". Lines marked COMPLETE
-# are ignored. The same week's schedule is posted once (saved in /data/maintenance_state.json).
+# posts them in the main server. A post with no Xbox line gives "No Xbox maintenance this week". Only the week's schedule is
+# posted: once per week (saved in /data/maintenance_state.json), plus an update when the post says [EXTENDED ...] (with the new
+# times); [IN PROGRESS] and COMPLETE notices and other edits are ignored.
 # Settings (FadeHost environment variables): MAINT_SOURCE_CHANNEL_ID (the followed channel), MAINT_TARGET_CHANNEL_ID (where the
 # post goes), MAINT_PING_ROLE_ID (optional role to ping when there IS Xbox maintenance). Without the first two it does nothing.
 MAINT_COLOUR = 0xE8964A
@@ -12951,6 +12952,18 @@ def _maint_clean(line: str) -> str:
     return line.replace("**", "").replace("__", "").strip()
 
 
+_MAINT_TAG = re.compile(r"\[([^\]]*)\]\s*")
+
+
+def _maint_tidy(line: str) -> str:
+    """Drops status tags like [IN PROGRESS] from a line, but keeps an [EXTENDED ...] tag (an extension is posted as an update)."""
+    extended = ""
+    for tag in _MAINT_TAG.findall(line):
+        if tag.strip().lower().startswith("extended"):
+            extended = "[" + " ".join(tag.split()) + "] "
+    return extended + _MAINT_TAG.sub("", line).strip()
+
+
 def _maint_parse(text: str) -> Optional[Tuple[str, List[str], bool]]:
     """(week label, the Xbox lines still to come, skip), or None if this isn't the weekly post. No lines and skip False means
     "no Xbox maintenance". An Xbox line marked COMPLETE is dropped; a post with nothing but those has skip True (post nothing)."""
@@ -12966,7 +12979,7 @@ def _maint_parse(text: str) -> Optional[Tuple[str, List[str], bool]]:
         if "complete" in line.lower():
             saw_complete = True
         elif "no maintenance" not in line.lower():
-            lines.append(line)
+            lines.append(_maint_tidy(line))
     return week, lines, (not lines and saw_complete)
 
 
@@ -13002,6 +13015,12 @@ def _maint_embed(week: str, lines: List[str], posted: datetime) -> discord.Embed
         return embed
     parts = []
     for line in lines:
+        note = ""
+        tag = _MAINT_TAG.match(line)
+        if tag and tag.group(1).lower().startswith("extended"):
+            note = tag.group(1)[len("extended"):].lstrip(" :-\u2013\u2014").strip()
+            line = line[tag.end():]
+            note = "\u23F1\uFE0F Extended" + (f": {note}" if note else "")
         label, _, detail = line.partition(":")
         if not _:
             label, detail = "", line
@@ -13011,9 +13030,10 @@ def _maint_embed(week: str, lines: List[str], posted: datetime) -> discord.Embed
         what = pieces[0].strip()
         when = _maint_when(pieces[1], posted) if len(pieces) > 1 else None
         if when:
-            parts.append(f"**{what}**\n<t:{when[0]}:F> \u2013 <t:{when[1]}:t>")
+            part = f"**{what}**\n<t:{when[0]}:F> \u2013 <t:{when[1]}:t>"
         else:
-            parts.append(f"**{what}**" + (f"\n{pieces[1].strip()}" if len(pieces) > 1 else ""))
+            part = f"**{what}**" + (f"\n{pieces[1].strip()}" if len(pieces) > 1 else "")
+        parts.append((note + "\n" if note else "") + part)
     embed = discord.Embed(
         title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
         description="\n\n".join(parts)[:4000] + "\n\n-# Times are shown in your local time.",
@@ -13053,7 +13073,9 @@ async def _maint_handle(message: Any) -> None:
     week, lines, skip = parsed
     if skip:
         return  # nothing but COMPLETE notices
-    key = week + "|" + "|".join(sorted(" ".join(l.split()).lower() for l in lines))
+    # One post per week; an extension (a line tagged [EXTENDED ...]) is posted again, once per distinct extension.
+    extended = sorted(" ".join(l.split()).lower() for l in lines if _MAINT_TAG.match(l))
+    key = week + ("|extended|" + "|".join(extended) if extended else "")
     async with _maint_lock:
         seen = _maint_seen()
         if key in seen:
