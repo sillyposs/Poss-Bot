@@ -2214,38 +2214,96 @@ async def limited(interaction: discord.Interaction):
 # --------------------------------------------------------------------------
 # /commands
 # --------------------------------------------------------------------------
+def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
+    """(page name, text) for each page of /commands. The /server line only appears in the servers that have /server."""
+    return [
+        ("Everyday", (
+            "`/remind` -- Opens a box: pick a template (or Custom) and a time from 1 minute to 5 hours, and Poss Bot reads your "
+            "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
+            "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
+            "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
+            "`/fixtures` -- Posts the next 7 days of Premier League fixtures.\n"
+            "`/scores` -- Shows today's Premier League scores (the feed runs a few minutes behind).\n"
+            "`/commands` -- Shows this list."
+        )),
+        ("ESO", (
+            "`/sos` -- Calls for help in Cyrodiil PvP and pings the SOS role. Shared 30-minute cooldown "
+            "for the whole server -- no exceptions.\n"
+            "`/roster` -- A short guide to using the roster and signing up for a group. Anyone can use it.\n"
+            + _esom_commands_line(interaction)
+        ).rstrip("\n")),
+        ("Members and roles", (
+            "`/tkl` -- Verify a new member to the Discord.\n"
+            "`/unverified` -- Lists everyone who currently has the Unverified role, with a count.\n"
+            "`/limited` -- Lists everyone who currently has the Limited Access role, with a count (Officers channels only).\n"
+            "`/rem` -- A utility command for Poss."
+        )),
+        ("Moderation", (
+            "`/ban` -- Bans a user, even if they have left (pick from the suggestions or enter their user ID).\n"
+            "`/kick` -- Kicks a member (pick from the suggestions or enter their user ID).\n"
+            "`/mute` -- Server-mutes a member who is in voice for a set time (1 minute to 24 hours); "
+            "they are unmuted automatically.\n"
+            "`/unmute` -- Ends a timed mute started with /mute early.\n"
+            "`/silence` -- Stops everyone from speaking in the voice channel you're in "
+            "(Generals are not affected; nobody is server-muted).\n"
+            "`/unsilence` -- Restores everyone's Speak permission to exactly how it was before /silence.\n"
+            "`/lock` -- Stops @everyone sending messages in a channel, forum or thread (leave the channel empty for the one you're in, or pick or enter another).\n"
+            "`/unlock` -- Undoes /lock, putting the permission back exactly as it was.\n"
+            "`/unverify` -- Takes away all of a member's roles and gives them the Unverified role (pick from the suggestions or enter their user ID; asks you first).\n"
+            "`/blacklist` -- Blocks someone from /remind, or unblocks them; leave user empty to see the list. Needs Mute Members.\n"
+            "`/announce` -- Posts an announcement in a channel you choose, with optional pings. Needs Manage Messages."
+        )),
+    ]
+
+
+class _CommandsPager(discord.ui.View):
+    """The paged /commands list: Previous and Next buttons under one private embed."""
+
+    def __init__(self, pages: List[Tuple[str, str]], owner_id: int):
+        super().__init__(timeout=300)
+        self.pages, self.owner_id, self.index = pages, owner_id, 0
+        self.interaction: Optional[discord.Interaction] = None
+        self._sync_buttons()
+
+    def embed(self) -> discord.Embed:
+        name, text = self.pages[self.index]
+        embed = discord.Embed(title=f"Poss Bot commands \u2022 {name}", description=text, colour=0x5185EA)
+        embed.set_footer(text=f"Page {self.index + 1} of {len(self.pages)}")
+        return embed
+
+    def _sync_buttons(self) -> None:
+        self.previous_page.disabled = self.index <= 0
+        self.next_page.disabled = self.index >= len(self.pages) - 1
+
+    async def _show(self, interaction: discord.Interaction, step: int) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("These buttons belong to someone else's /commands.", ephemeral=True)
+            return
+        self.index = max(0, min(len(self.pages) - 1, self.index + step))
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Previous", emoji="\u25C0\uFE0F", style=discord.ButtonStyle.secondary)
+    async def previous_page(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._show(interaction, -1)
+
+    @discord.ui.button(label="Next", emoji="\u25B6\uFE0F", style=discord.ButtonStyle.primary)
+    async def next_page(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._show(interaction, 1)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.interaction is not None:
+            with contextlib.suppress(Exception):
+                await self.interaction.edit_original_response(view=self)
+
+
 @bot.tree.command(name="commands", description="Show this bot's commands and what they do.")
 async def commands_help(interaction: discord.Interaction):
-    await interaction.response.send_message(
-        "**Available commands**\n"
-        "`/silence` -- Stops everyone from speaking in the voice channel you're in "
-        "(Generals are not affected; nobody is server-muted).\n"
-        "`/unsilence` -- Restores everyone's Speak permission to exactly how it was "
-        "before /silence.\n"
-        "`/mute` -- Server-mutes a member who is in voice for a set time (1 minute to 24 hours); "
-        "they are unmuted automatically.\n"
-        "`/unmute` -- Ends a timed mute started with /mute early.\n"
-        "`/unverified` -- Lists everyone who currently has the Unverified role, with a count.\n"
-        "`/limited` -- Lists everyone who currently has the Limited Access role, with a count (Officers channels only).\n"
-        "`/tkl` -- Verify a new member to the Discord.\n"
-        "`/rem` -- A utility command for Poss.\n"
-        "`/ban` -- Bans a user, even if they have left (pick from the suggestions or enter their user ID).\n"
-        "`/kick` -- Kicks a member (pick from the suggestions or enter their user ID).\n"
-        "`/unverify` -- Takes away all of a member's roles and gives them the Unverified role (pick from the suggestions or enter their user ID; asks you first).\n"
-        "`/lock` -- Stops @everyone sending messages in a channel, forum or thread (leave the channel empty for the one you're in, or pick or enter another).\n"
-        "`/unlock` -- Undoes /lock, putting the permission back exactly as it was.\n"
-        "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
-        "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
-        "`/sos` -- Calls for help in Cyrodiil PvP and pings the SOS role. Shared 30-minute cooldown "
-        "for the whole server -- no exceptions.\n"
-        "`/roster` -- A short guide to using the roster and signing up for a group. Anyone can use it.\n"
-        "`/announce` -- Posts an announcement in a channel you choose, with optional pings. Needs Manage Messages.\n"
-        + _esom_commands_line(interaction) +
-        "`/commands` -- Shows this list.",
-        ephemeral=True,
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
-    await _remind_commands_followup(interaction)
+    view = _CommandsPager(_commands_pages(interaction), interaction.user.id)
+    view.interaction = interaction
+    await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 # --------------------------------------------------------------------------
@@ -11326,8 +11384,34 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.19.0"
+BOT_VERSION = "1.22.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.22.0",
+        "30 Dec 2026",
+        [
+            "\U0001F6E0\uFE0F **Xbox maintenance** \u2014 each week Poss Bot picks the Xbox megaservers out of the ESO team\u2019s "
+            "maintenance announcement and posts just those times (in your own time zone), or says there is none.",
+        ],
+    ),
+    (
+        "1.21.0",
+        "30 Dec 2026",
+        [
+            "\u26BD **/scores** \u2014 shows today\u2019s Premier League scores, with the scorers where the feed has them. "
+            "The feed runs a few minutes behind, so scores can lag.",
+            "\U0001F4C5 **/fixtures** can now be used by anyone.",
+        ],
+    ),
+    (
+        "1.20.0",
+        "29 Dec 2026",
+        [
+            "\u26BD **Premier League fixtures** \u2014 every Monday morning Poss Bot posts the coming week\u2019s matches in the "
+            "football channel, with kick-off times in your own time zone. Moderators can post them any time with `/fixtures`.",
+            "\U0001F4D6 **/commands** is now a tidy paged list with Previous and Next buttons.",
+        ],
+    ),
     (
         "1.19.0",
         "27 Dec 2026",
@@ -11883,8 +11967,22 @@ def _srvlog_embed(title: str, colour: int, lines: List[str], target_id: Any, whe
     if len(description) > 4000:
         description = description[:3999] + "\u2026"
     embed = discord.Embed(title=title, description=description, colour=colour)
-    embed.set_footer(text=f"ID: {target_id} | {_memberlog_date(when)}")
+    embed.set_footer(text=f"ID: {target_id if target_id is not None else 'unknown'} | {_memberlog_date(when)}")
     return embed
+
+
+def _srvlog_find_new_channel(guild: Any, name: Optional[str], when: datetime, category: bool) -> Any:
+    """A channel made just before `when` (matching `name` if we have it), for when the audit log gave no ID."""
+    best = None
+    for channel in getattr(guild, "channels", None) or []:
+        if (channel.__class__.__name__ == "CategoryChannel") != category:
+            continue
+        if name and channel.name != name:
+            continue
+        age = (when - channel.created_at).total_seconds()
+        if -30 <= age <= 120 and (best is None or channel.created_at > best.created_at):
+            best = channel
+    return best
 
 
 def _srvlog_entry_embed(entry) -> Optional[discord.Embed]:
@@ -11909,7 +12007,14 @@ def _srvlog_entry_embed(entry) -> Optional[discord.Embed]:
         kind = _srvlog_kind(kind_raw)
         is_category = kind == "category"
         noun = "Category" if is_category else "Channel"
-        if created and not is_category:
+        found = None
+        if created and not target_id:  # Discord sometimes sends no ID (seen when a channel is duplicated): find it instead
+            found = _srvlog_find_new_channel(getattr(entry, "guild", None), name, when, is_category)
+            if found is not None:
+                target_id = found.id
+            if name is None and found is not None:
+                name = found.name
+        if created and not is_category and target_id:
             subject = f"<#{target_id}>"
         else:
             subject = f"**{'' if is_category else '#'}{_srvlog_clip(name or 'unknown')}**"
@@ -12284,6 +12389,715 @@ async def msglog_bulk_delete(payload: discord.RawBulkMessageDeleteEvent):
         await _msglog_post_deleted(payload.guild_id, list(payload.message_ids))
     except Exception:
         log.exception("Message log: could not log deleted messages")
+
+
+# --------------------------------------------------------------------------
+# Premier League fixtures  (a weekly post, plus /fixtures)
+#
+# Every Monday at FOOTBALL_POST_HOUR (UK time) Poss Bot posts the coming week's Premier League fixtures in the football channel:
+# one embed, a heading per day, one line per match ("<badge> Liverpool 12:30 Arsenal <badge>", the time is a Discord
+# timestamp, so everyone sees it in their own time zone). The week runs from the day after the post to the FOLLOWING Monday,
+# so each match is in exactly one weekly post. Footer: "Poss Bot watching [premier-league]".
+#
+# Like "What's new", it posts when the bot starts if this week's post hasn't been made yet, so a deploy after the channel is
+# set up makes the first post straight away (and a later deploy in the same week doesn't repeat it). If the post can't be made
+# (the data source is down) it tries again every 30 minutes. A week with no matches (an international break) is not posted.
+#
+# Data: football-data.org (free key). Settings (environment variables on the host):
+#   FOOTBALL_DATA_API_KEY   the key from football-data.org (sent only to api.football-data.org). Without it nothing is posted.
+#   FOOTBALL_CHANNEL_ID     the channel for the weekly post. Without it the weekly post is off (/fixtures still works).
+#   FOOTBALL_STATE_PATH     optional; where the last post is remembered (default /data/football_state.json).
+# The club badges are the bot's own custom emojis ("application emojis", named pl_liv, pl_ars ...). The bot uploads each
+# one from football-data.org the first time that club is posted; a club whose badge can't be fetched is shown without one.
+# Add Pillow to requirements.txt so big badges are shrunk to fit Discord's emoji limit.
+#
+# /fixtures (Manage Messages) posts the next 7 days on demand, in the football channel (or in the channel you use it in if none is set).
+# --------------------------------------------------------------------------
+
+FOOTBALL_POST_WEEKDAY = 0   # Monday
+FOOTBALL_POST_HOUR = 9      # UK time
+FOOTBALL_COLOUR = 0x8446C4
+FOOTBALL_RETRY_SECONDS = 1800
+FOOTBALL_COMMAND_COOLDOWN = 60
+_FOOTBALL_API = "https://api.football-data.org/v4/competitions/PL/matches"
+_FOOTBALL_TIMEOUT = 15
+_FOOTBALL_MAX_BYTES = 2 * 1024 * 1024
+_FOOTBALL_EMOJI_MAX_BYTES = 256 * 1024  # Discord's limit for one emoji image
+_FOOTBALL_MAX_LINES = 3800  # characters of embed text kept (Discord allows 4096)
+_FOOTBALL_FOOTER = "Poss Bot watching [premier-league]"
+
+FOOTBALL_STATE_FILE = Path(
+    os.environ.get("FOOTBALL_STATE_PATH")
+    or (Path("/data/football_state.json") if Path("/data").is_dir() else Path(__file__).parent / "football_state.json")
+)
+
+
+def _football_channel_id() -> int:
+    try:
+        return int(os.environ.get("FOOTBALL_CHANNEL_ID", "").strip() or 0)
+    except ValueError:
+        return 0
+
+
+class _FootballRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # a redirect would carry the key somewhere else, so it is an error
+        return None
+
+
+def _football_get(url: str, key: Optional[str]) -> bytes:
+    """One GET (blocks; run it in a worker thread). `key` is sent only to the football-data.org API."""
+    headers = {"User-Agent": "PossBot"}
+    if key:
+        headers["X-Auth-Token"] = key
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.build_opener(_FootballRedirects).open(request, timeout=_FOOTBALL_TIMEOUT) as response:
+        data = response.read(_FOOTBALL_MAX_BYTES + 1)
+    if len(data) > _FOOTBALL_MAX_BYTES:
+        raise ValueError("response too large")
+    return data
+
+
+async def _football_fetch(start: datetime, end: datetime) -> List[dict]:
+    """The Premier League matches that kick off between `start` and `end` (aware datetimes), earliest first. Raises on any failure."""
+    key = os.environ.get("FOOTBALL_DATA_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("FOOTBALL_DATA_API_KEY is not set")
+    utc = timezone.utc
+    first, last = start.astimezone(utc).date(), end.astimezone(utc).date() + timedelta(days=1)
+    url = f"{_FOOTBALL_API}?dateFrom={first.isoformat()}&dateTo={last.isoformat()}"
+    data = await asyncio.wait_for(asyncio.to_thread(_football_get, url, key), _FOOTBALL_TIMEOUT + 10)
+    matches = json.loads(data.decode("utf-8")).get("matches")
+    if not isinstance(matches, list):
+        raise ValueError("unexpected answer from football-data.org")
+    found = []
+    for match in matches:
+        try:
+            kickoff = datetime.strptime(match["utcDate"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=utc)
+        except Exception:
+            continue
+        if match.get("status") == "CANCELLED" or not (start <= kickoff <= end):
+            continue
+        if not isinstance(match.get("homeTeam"), dict) or not isinstance(match.get("awayTeam"), dict):
+            continue
+        found.append(dict(match, _kickoff=kickoff))
+    return sorted(found, key=lambda m: (m["_kickoff"], str(m.get("id"))))
+
+
+def _football_window(now: datetime) -> Tuple[str, datetime, datetime]:
+    """(this week's slot, start, end) for the weekly post: the slot is the date of the latest post time that has passed; the
+    window runs from the day after it (or now, if later) to the end of the following Monday, UK time."""
+    tz = _memberlog_tz()
+    local = now.astimezone(tz)
+    slot = local.date() - timedelta(days=(local.weekday() - FOOTBALL_POST_WEEKDAY) % 7)
+    if local < datetime(slot.year, slot.month, slot.day, FOOTBALL_POST_HOUR, tzinfo=tz):
+        slot -= timedelta(days=7)
+    day_after = datetime(slot.year, slot.month, slot.day, tzinfo=tz) + timedelta(days=1)
+    last_day = slot + timedelta(days=7)
+    end = datetime(last_day.year, last_day.month, last_day.day, 23, 59, 59, tzinfo=tz)
+    return slot.isoformat(), max(now, day_after.astimezone(now.tzinfo or timezone.utc)), end.astimezone(now.tzinfo or timezone.utc)
+
+
+def _football_day_heading(kickoff: datetime) -> str:
+    local = kickoff.astimezone(_memberlog_tz())
+    return f"{local:%A} {local.day} {local:%B}"
+
+
+def _football_embed(matches: List[dict], emojis: Dict[str, str]) -> discord.Embed:
+    """The fixtures embed. `emojis` maps a club's three-letter code to its badge emoji (a club without one is shown without)."""
+    days: List[Tuple[str, List[str]]] = []
+    for match in matches:
+        heading = _football_day_heading(match["_kickoff"])
+        home, away = match["homeTeam"], match["awayTeam"]
+        when = "Postponed" if match.get("status") == "POSTPONED" else f"<t:{int(match['_kickoff'].timestamp())}:t>"
+        home_badge, away_badge = emojis.get(home.get("tla") or ""), emojis.get(away.get("tla") or "")
+        line = (
+            (f"{home_badge} " if home_badge else "")
+            + f"**{home.get('shortName') or home.get('name') or '?'}** {when} **{away.get('shortName') or away.get('name') or '?'}**"
+            + (f" {away_badge}" if away_badge else "")
+        )
+        if not days or days[-1][0] != heading:
+            days.append((heading, []))
+        days[-1][1].append(line)
+    text, shown = "", 0
+    for heading, lines in days:
+        block = f"**{heading}**\n" + "\n".join(lines) + "\n\n"
+        if len(text) + len(block) > _FOOTBALL_MAX_LINES:
+            break
+        text += block
+        shown += len(lines)
+    if shown < len(matches):
+        text += f"\u2026and {len(matches) - shown} more matches."
+    days_of_play = sorted({m.get("matchday") for m in matches if isinstance(m.get("matchday"), int)})
+    if not days_of_play:
+        title = "Premier League"
+    elif days_of_play[0] == days_of_play[-1]:
+        title = f"Premier League \u2022 Matchweek {days_of_play[0]}"
+    else:
+        title = f"Premier League \u2022 Matchweeks {days_of_play[0]}\u2013{days_of_play[-1]}"
+    embed = discord.Embed(
+        title=title,
+        description="Fixtures for the coming week. Kick-off times are shown in your local time.\n\n" + text.rstrip(),
+        colour=FOOTBALL_COLOUR,
+    )
+    embed.set_footer(text=_FOOTBALL_FOOTER)
+    return embed
+
+
+async def _football_badge_image(url: str) -> Optional[bytes]:
+    """A club badge as PNG bytes that fit Discord's emoji limit, or None if it can't be fetched or converted."""
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme != "https" or not (parts.hostname or "").endswith("football-data.org"):
+        return None
+    data = await asyncio.wait_for(asyncio.to_thread(_football_get, url, None), _FOOTBALL_TIMEOUT + 10)
+    if url.lower().endswith(".svg") or data.lstrip()[:4] in (b"<svg", b"<?xm"):
+        try:
+            import cairosvg  # optional: only needed for the few badges that are SVG files
+
+            data = cairosvg.svg2png(bytestring=data, output_width=128, output_height=128)
+        except Exception:
+            return None
+    try:
+        import io
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(data)).convert("RGBA")
+        image.thumbnail((128, 128))
+        out = io.BytesIO()
+        image.save(out, format="PNG")
+        data = out.getvalue()
+    except ImportError:
+        pass  # without Pillow the picture is used as it is, if it is already a small PNG
+    except Exception:
+        return None
+    if not data.startswith(b"\x89PNG") or len(data) > _FOOTBALL_EMOJI_MAX_BYTES:
+        return None
+    return data
+
+
+_football_emoji_failed: Set[str] = set()
+
+
+async def _football_emojis(matches: List[dict]) -> Dict[str, str]:
+    """{club code: emoji text} for the clubs in these matches, uploading any badge the bot doesn't have yet. Never raises."""
+    result: Dict[str, str] = {}
+    try:
+        have = {emoji.name: emoji for emoji in await bot.fetch_application_emojis()}
+    except Exception:
+        log.exception("Football fixtures: could not read the bot's emojis; badges will be left out")
+        return result
+    teams: Dict[str, dict] = {}
+    for match in matches:
+        for side in ("homeTeam", "awayTeam"):
+            team = match[side]
+            if isinstance(team.get("tla"), str) and team["tla"]:
+                teams.setdefault(team["tla"], team)
+    for tla, team in teams.items():
+        name = f"pl_{re.sub('[^a-z0-9]', '', tla.lower())}"
+        if name in have:
+            result[tla] = str(have[name])
+            continue
+        if name in _football_emoji_failed or not isinstance(team.get("crest"), str):
+            continue
+        try:
+            image = await _football_badge_image(team["crest"])
+            if image is None:
+                raise ValueError("no usable badge picture")
+            created = await asyncio.wait_for(bot.create_application_emoji(name=name, image=image), 30)
+            result[tla] = str(created)
+            await asyncio.sleep(1)
+        except Exception:
+            _football_emoji_failed.add(name)
+            log.warning("Football fixtures: could not add the badge for %s; it will be shown without one", tla, exc_info=True)
+    return result
+
+
+async def _football_build(start: datetime, end: datetime) -> Optional[discord.Embed]:
+    """The embed for that window, or None if there are no matches. Raises if the data can't be fetched."""
+    matches = await _football_fetch(start, end)
+    if not matches:
+        return None
+    return _football_embed(matches, await _football_emojis(matches))
+
+
+def _football_last_slot() -> Optional[str]:
+    try:
+        value = json.loads(FOOTBALL_STATE_FILE.read_text(encoding="utf-8")).get("last_slot")
+        return value if isinstance(value, str) else None
+    except FileNotFoundError:
+        return None
+    except Exception:
+        log.warning("Football fixtures: could not read %s; treating this week as not posted", FOOTBALL_STATE_FILE)
+        return None
+
+
+def _football_save_slot(slot: str) -> None:
+    temp = FOOTBALL_STATE_FILE.with_name(FOOTBALL_STATE_FILE.name + ".tmp")
+    temp.write_text(json.dumps({"version": 1, "last_slot": slot}, indent=2), encoding="utf-8")
+    os.replace(temp, FOOTBALL_STATE_FILE)
+
+
+_football_next_try = 0.0
+_football_task: Optional["asyncio.Task[Any]"] = None
+_football_cooldown: Dict[int, float] = {}
+
+
+async def _football_tick() -> None:
+    """Post this week's fixtures if the time has come and they haven't been posted yet."""
+    global _football_next_try
+    channel_id = _football_channel_id()
+    if not channel_id or not os.environ.get("FOOTBALL_DATA_API_KEY", "").strip() or time.time() < _football_next_try:
+        return
+    now = _utcnow()
+    slot, start, end = _football_window(now)
+    if _football_last_slot() == slot:
+        return
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        log.warning("Football fixtures: channel %s not found; will try again later", channel_id)
+        _football_next_try = time.time() + FOOTBALL_RETRY_SECONDS
+        return
+    try:
+        embed = await _football_build(start, end)
+        if embed is not None:
+            await asyncio.wait_for(channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none()), _SEND_TIMEOUT)
+            log.info("Football fixtures: posted the week of %s in #%s", slot, getattr(channel, "name", channel_id))
+        else:
+            log.info("Football fixtures: no Premier League matches for the week of %s; nothing posted", slot)
+        _football_save_slot(slot)
+    except Exception:
+        log.exception("Football fixtures: could not post the week of %s; trying again in %d minutes", slot, FOOTBALL_RETRY_SECONDS // 60)
+        _football_next_try = time.time() + FOOTBALL_RETRY_SECONDS
+
+
+async def _football_loop() -> None:
+    await asyncio.sleep(20)  # let the bot finish starting (and What's new post) first
+    while True:
+        try:
+            await _football_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Football fixtures: the timer hit an error and will keep going")
+        await asyncio.sleep(60)
+
+
+@bot.listen("on_ready")
+async def football_ready():
+    global _football_task
+    try:
+        if _football_task is not None and not _football_task.done():
+            return
+        _football_task = asyncio.create_task(_football_loop(), name="football-fixtures")
+        channel_id = _football_channel_id()
+        log.info(
+            "Football fixtures: %s; %s; weekly post Monday %02d:00 UK, last post for the week of %s",
+            "key set" if os.environ.get("FOOTBALL_DATA_API_KEY", "").strip() else "NO KEY (FOOTBALL_DATA_API_KEY)",
+            f"channel {channel_id}" if channel_id else "NO CHANNEL (FOOTBALL_CHANNEL_ID), weekly post is off",
+            FOOTBALL_POST_HOUR, _football_last_slot() or "never",
+        )
+    except Exception:
+        log.exception("Football fixtures: could not start")
+
+
+@bot.tree.command(name="fixtures", description="Post the next 7 days of Premier League fixtures.")
+@app_commands.guild_only()
+async def fixtures_command(interaction: discord.Interaction):
+    none = discord.AllowedMentions.none()
+    wait = _football_wait(interaction.user.id)
+    if wait > 0:
+        await interaction.response.send_message(f"Please wait {int(wait) + 1} more second(s).", ephemeral=True, allowed_mentions=none)
+        return
+    if not os.environ.get("FOOTBALL_DATA_API_KEY", "").strip():
+        await interaction.response.send_message("The fixtures feed isn't set up yet (no football-data.org key).", ephemeral=True, allowed_mentions=none)
+        return
+    await interaction.response.defer(ephemeral=True)
+    _football_mark_used(interaction.user.id)
+    now = _utcnow()
+    try:
+        embed = await _football_build(now, now + timedelta(days=7))
+    except Exception:
+        log.exception("/fixtures could not fetch the fixtures")
+        await interaction.followup.send("I couldn't get the fixtures just now. Please try again in a few minutes.", ephemeral=True, allowed_mentions=none)
+        return
+    if embed is None:
+        await interaction.followup.send("There are no Premier League fixtures in the next 7 days.", ephemeral=True, allowed_mentions=none)
+        return
+    target = bot.get_channel(_football_channel_id()) if _football_channel_id() else None
+    if target is None or getattr(target, "guild", None) is None or target.guild.id != interaction.guild_id:
+        target = interaction.channel
+    try:
+        await asyncio.wait_for(target.send(embed=embed, allowed_mentions=none), _SEND_TIMEOUT)
+    except Exception:
+        log.exception("/fixtures could not post the fixtures")
+        await interaction.followup.send("I couldn't post in that channel. Please check that I can send messages and embeds there.", ephemeral=True, allowed_mentions=none)
+        return
+    await interaction.followup.send(f"Posted in {getattr(target, 'mention', 'the channel')}.", ephemeral=True, allowed_mentions=none)
+
+
+# --- /scores: today's Premier League scores (the free feed is delayed, which the footer says) ---
+FOOTBALL_GLOBAL_COOLDOWN = 15   # seconds between uses by anybody, to protect the free plan's 10 calls a minute
+FOOTBALL_SCORES_CACHE = 30      # seconds a fetched list of today's matches is reused
+_FOOTBALL_SCORES_FOOTER = "Scores are delayed and may be a few minutes behind."
+_FOOTBALL_MAX_DETAIL_CALLS = 6  # at most this many single-match lookups (for the scorers) per /scores
+_football_last_any = -1e9
+_football_scores_cache: Tuple[float, str, List[dict]] = (-1e9, "", [])
+_football_goal_cache: Dict[Any, Tuple[Any, List[dict]]] = {}
+_FOOTBALL_STARTED = ("IN_PLAY", "PAUSED", "FINISHED", "AWARDED", "SUSPENDED")
+
+
+def _football_wait(user_id: int) -> float:
+    """Seconds this person must still wait before /fixtures or /scores (0 if they can go ahead)."""
+    now = time.monotonic()
+    return max(
+        FOOTBALL_COMMAND_COOLDOWN - (now - _football_cooldown.get(user_id, -1e9)),
+        FOOTBALL_GLOBAL_COOLDOWN - (now - _football_last_any),
+        0.0,
+    )
+
+
+def _football_mark_used(user_id: int) -> None:
+    global _football_last_any
+    _football_cooldown[user_id] = _football_last_any = time.monotonic()
+
+
+def _football_today(now: datetime) -> Tuple[str, datetime, datetime]:
+    """(today's date, start, end) in UK time, as aware datetimes in the same zone as `now`."""
+    tz = _memberlog_tz()
+    local = now.astimezone(tz)
+    start = datetime(local.year, local.month, local.day, tzinfo=tz)
+    end = datetime(local.year, local.month, local.day, 23, 59, 59, tzinfo=tz)
+    zone = now.tzinfo or timezone.utc
+    return local.date().isoformat(), start.astimezone(zone), end.astimezone(zone)
+
+
+def _football_clock(goal: dict) -> str:
+    minute = goal.get("minute")
+    if not isinstance(minute, int):
+        return ""
+    extra = goal.get("injuryTime")
+    return f"{minute}+{extra}'" if isinstance(extra, int) and extra > 0 else f"{minute}'"
+
+
+def _football_score(match: dict) -> Optional[Tuple[int, int]]:
+    full = (match.get("score") or {}).get("fullTime") or {}
+    home, away = full.get("home"), full.get("away")
+    return (home, away) if isinstance(home, int) and isinstance(away, int) else None
+
+
+async def _football_fill_goals(matches: List[dict]) -> None:
+    """Looks up the goals for started matches that need it (a few at most), remembering them until the score changes."""
+    key = os.environ.get("FOOTBALL_DATA_API_KEY", "").strip()
+    calls = 0
+    for match in matches:
+        if match.get("status") not in _FOOTBALL_STARTED or isinstance(match.get("goals"), list):
+            continue
+        score = _football_score(match)
+        if score is None or sum(score) == 0:
+            continue
+        cached = _football_goal_cache.get(match.get("id"))
+        if cached and cached[0] == score:
+            continue
+        if calls >= _FOOTBALL_MAX_DETAIL_CALLS:
+            break
+        calls += 1
+        try:
+            data = await asyncio.wait_for(
+                asyncio.to_thread(_football_get, f"https://api.football-data.org/v4/matches/{match.get('id')}", key),
+                _FOOTBALL_TIMEOUT + 10,
+            )
+            goals = json.loads(data.decode("utf-8")).get("goals")
+        except Exception:
+            log.warning("Football scores: could not get the goals for match %s", match.get("id"), exc_info=True)
+            break  # most likely the rate limit; the scores are still shown, just without scorers
+        if isinstance(goals, list):
+            _football_goal_cache[match.get("id")] = (score, [g for g in goals if isinstance(g, dict)])
+
+
+def _football_goal_line(goal: dict) -> str:
+    scorer = goal.get("scorer") if isinstance(goal.get("scorer"), dict) else {}
+    name = scorer.get("name") or "Unknown"
+    kind = goal.get("type")
+    tag = " (pen)" if kind == "PENALTY" else " (OG)" if kind == "OWN" else ""
+    team = goal.get("team") if isinstance(goal.get("team"), dict) else {}
+    club = f" ({team.get('tla')})" if team.get("tla") and kind != "OWN" else ""
+    clock = _football_clock(goal)
+    return f"\u26BD {name}{tag}{club}" + (f" {clock}" if clock else "")
+
+
+def _football_scores_embed(matches: List[dict], emojis: Dict[str, str], today: datetime) -> discord.Embed:
+    local = today.astimezone(_memberlog_tz())
+    blocks: List[str] = []
+    for match in matches:
+        home, away = match["homeTeam"], match["awayTeam"]
+        hb, ab = emojis.get(home.get("tla") or ""), emojis.get(away.get("tla") or "")
+        status, score = match.get("status"), _football_score(match)
+        if status in _FOOTBALL_STARTED and score is not None:
+            middle = f"**{score[0]} \u2013 {score[1]}**"
+            if status == "FINISHED" or status == "AWARDED":
+                tail = " \u2014 FT"
+            elif status == "PAUSED":
+                tail = " \u2014 HT"
+            elif status == "SUSPENDED":
+                tail = " \u2014 Suspended"
+            else:
+                minute = match.get("minute")
+                tail = f" \u2014 {minute}'" if isinstance(minute, int) else " \u2014 Live"
+        elif status == "POSTPONED":
+            middle, tail = "Postponed", ""
+        else:
+            middle, tail = f"<t:{int(match['_kickoff'].timestamp())}:t>", ""
+        line = (
+            (f"{hb} " if hb else "")
+            + f"**{home.get('shortName') or home.get('name') or '?'}** {middle} **{away.get('shortName') or away.get('name') or '?'}**"
+            + (f" {ab}" if ab else "") + tail
+        )
+        goals = sorted(
+            (g for g in (match.get("goals") if isinstance(match.get("goals"), list) else (_football_goal_cache.get(match.get("id")) or (None, []))[1]) if isinstance(g, dict)),
+            key=lambda g: ((g.get("minute") if isinstance(g.get("minute"), int) else 0), (g.get("injuryTime") if isinstance(g.get("injuryTime"), int) else 0)),
+        ) if status in _FOOTBALL_STARTED else []
+        blocks.append(line + "".join("\n" + _football_goal_line(g) for g in goals))
+    text, shown = "", 0
+    for block in blocks:
+        if len(text) + len(block) + 2 > _FOOTBALL_MAX_LINES:
+            break
+        text += block + "\n\n"
+        shown += 1
+    if shown < len(blocks):
+        text += f"\u2026and {len(blocks) - shown} more matches."
+    embed = discord.Embed(
+        title="Premier League \u2022 Today\u2019s scores",
+        description=f"**{local:%A} {local.day} {local:%B}**\n\n" + text.rstrip(),
+        colour=FOOTBALL_COLOUR,
+    )
+    embed.set_footer(text=_FOOTBALL_SCORES_FOOTER)
+    return embed
+
+
+@bot.tree.command(name="scores", description="Show today's Premier League scores.")
+@app_commands.guild_only()
+async def scores_command(interaction: discord.Interaction):
+    global _football_scores_cache
+    none = discord.AllowedMentions.none()
+    wait = _football_wait(interaction.user.id)
+    if wait > 0:
+        await interaction.response.send_message(f"Please wait {int(wait) + 1} more second(s).", ephemeral=True, allowed_mentions=none)
+        return
+    if not os.environ.get("FOOTBALL_DATA_API_KEY", "").strip():
+        await interaction.response.send_message("The scores feed isn't set up yet (no football-data.org key).", ephemeral=True, allowed_mentions=none)
+        return
+    await interaction.response.defer()
+    _football_mark_used(interaction.user.id)
+    now = _utcnow()
+    day, start, end = _football_today(now)
+    try:
+        stamp, cached_day, cached = _football_scores_cache
+        if cached_day == day and time.monotonic() - stamp < FOOTBALL_SCORES_CACHE:
+            matches = cached
+        else:
+            matches = await _football_fetch(start, end)
+            _football_scores_cache = (time.monotonic(), day, matches)
+        await _football_fill_goals(matches)
+        emojis = await _football_emojis(matches) if matches else {}
+        embed = _football_scores_embed(matches, emojis, now) if matches else None
+    except Exception:
+        log.exception("/scores could not get the scores")
+        await interaction.followup.send("I couldn't get the scores just now. Please try again in a few minutes.", ephemeral=True, allowed_mentions=none)
+        return
+    if embed is None:
+        await interaction.followup.send("There are no Premier League matches today.", ephemeral=True, allowed_mentions=none)
+        return
+    await interaction.followup.send(embed=embed, allowed_mentions=none)
+
+
+# --------------------------------------------------------------------------
+# Xbox maintenance: picks the Xbox lines out of the ESO team's weekly maintenance post
+# --------------------------------------------------------------------------
+# The ESO Discord's maintenance channel is an announcement channel. Following it puts a copy of each post into a channel
+# in the test server (Discord does that, not the bot). Poss Bot reads the copy, keeps only the lines that mention Xbox, and
+# posts them in the main server. A post with no Xbox line gives "No Xbox maintenance this week". Lines marked COMPLETE
+# are ignored. The same week's schedule is posted once (saved in /data/maintenance_state.json).
+# Settings (FadeHost environment variables): MAINT_SOURCE_CHANNEL_ID (the followed channel), MAINT_TARGET_CHANNEL_ID (where the
+# post goes), MAINT_PING_ROLE_ID (optional role to ping when there IS Xbox maintenance). Without the first two it does nothing.
+MAINT_COLOUR = 0xE8964A
+MAINT_NONE_COLOUR = 0x7BDCB1
+_MAINT_FOOTER = "Poss Bot watching [maintenance]"
+MAINT_STATE_FILE = Path(
+    os.environ.get("MAINT_STATE_PATH")
+    or (Path("/data/maintenance_state.json") if Path("/data/").is_dir() else Path(__file__).parent / "maintenance_state.json")
+)
+_MAINT_HEADER = re.compile(r"maintenance\s+for\s+the\s+week\s+of\s+([A-Za-z]+\s+\d{1,2})", re.IGNORECASE)
+_MAINT_TIMES = re.compile(r"([A-Za-z]+)\s+(\d{1,2})\b.*?\(\s*(\d{1,2}:\d{2})\s*UTC\s*\).*?\(\s*(\d{1,2}:\d{2})\s*UTC\s*\)", re.IGNORECASE | re.DOTALL)
+_MAINT_MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"], 1)}
+_maint_lock = asyncio.Lock()
+
+
+def _maint_env_id(name: str) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or 0)
+    except ValueError:
+        return 0
+
+
+def _maint_text(message: Any) -> str:
+    text = getattr(message, "content", "") or ""
+    if not text.strip():
+        text = "\n".join((e.description or "") for e in getattr(message, "embeds", []) or [])
+    return text
+
+
+def _maint_clean(line: str) -> str:
+    line = line.strip().lstrip("\u2022\u00b7*-\u2013\u2014 \t").strip()
+    return line.replace("**", "").replace("__", "").strip()
+
+
+def _maint_parse(text: str) -> Optional[Tuple[str, List[str], bool]]:
+    """(week label, the Xbox lines still to come, skip), or None if this isn't the weekly post. No lines and skip False means
+    "no Xbox maintenance". An Xbox line marked COMPLETE is dropped; a post with nothing but those has skip True (post nothing)."""
+    header = _MAINT_HEADER.search(text)
+    if not header:
+        return None
+    week = " ".join(header.group(1).split())
+    lines, saw_complete = [], False
+    for raw in text.splitlines():
+        line = _maint_clean(raw)
+        if "xbox" not in line.lower() or _MAINT_HEADER.search(line):
+            continue
+        if "complete" in line.lower():
+            saw_complete = True
+        elif "no maintenance" not in line.lower():
+            lines.append(line)
+    return week, lines, (not lines and saw_complete)
+
+
+def _maint_when(detail: str, posted: datetime) -> Optional[Tuple[int, int]]:
+    """(start, end) as Unix times from text like 'January 5, 3:00AM EST (8:00 UTC) - 12:00PM EST (17:00 UTC)', or None."""
+    found = _MAINT_TIMES.search(detail)
+    if not found:
+        return None
+    month = _MAINT_MONTHS.get(found.group(1).lower())
+    if month is None:
+        return None
+    year = posted.year + (1 if month < posted.month - 6 else 0)
+    try:
+        sh, sm = (int(x) for x in found.group(3).split(":"))
+        eh, em = (int(x) for x in found.group(4).split(":"))
+        start = datetime(year, month, int(found.group(2)), sh, sm, tzinfo=timezone.utc)
+        end = datetime(year, month, int(found.group(2)), eh, em, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if end <= start:
+        end += timedelta(days=1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def _maint_embed(week: str, lines: List[str], posted: datetime) -> discord.Embed:
+    if not lines:
+        embed = discord.Embed(
+            title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
+            description="No Xbox maintenance this week.",
+            colour=MAINT_NONE_COLOUR,
+        )
+        embed.set_footer(text=_MAINT_FOOTER)
+        return embed
+    parts = []
+    for line in lines:
+        label, _, detail = line.partition(":")
+        if not _:
+            label, detail = "", line
+        label = label.strip() if "xbox" in label.lower() and len(label) < 25 else ""
+        detail = detail if label else line
+        pieces = re.split(r"\s+[\u2013\u2014]\s+", detail.strip(), maxsplit=1)
+        what = pieces[0].strip()
+        when = _maint_when(pieces[1], posted) if len(pieces) > 1 else None
+        if when:
+            parts.append(f"**{what}**\n<t:{when[0]}:F> \u2013 <t:{when[1]}:t>")
+        else:
+            parts.append(f"**{what}**" + (f"\n{pieces[1].strip()}" if len(pieces) > 1 else ""))
+    embed = discord.Embed(
+        title=f"\U0001F6E0\uFE0F Xbox maintenance \u2022 week of {week}",
+        description="\n\n".join(parts)[:4000] + "\n\n-# Times are shown in your local time.",
+        colour=MAINT_COLOUR,
+    )
+    embed.set_footer(text=_MAINT_FOOTER)
+    return embed
+
+
+def _maint_seen() -> List[str]:
+    try:
+        data = json.loads(MAINT_STATE_FILE.read_text(encoding="utf-8"))
+        keys = data.get("keys")
+        return [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []
+    except Exception:
+        return []
+
+
+def _maint_remember(keys: List[str]) -> None:
+    try:
+        tmp = MAINT_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"keys": keys[-30:]}), encoding="utf-8")
+        os.replace(tmp, MAINT_STATE_FILE)
+    except Exception:
+        log.exception("Xbox maintenance: could not save its state")
+
+
+async def _maint_handle(message: Any) -> None:
+    source, target_id = _maint_env_id("MAINT_SOURCE_CHANNEL_ID"), _maint_env_id("MAINT_TARGET_CHANNEL_ID")
+    if not source or not target_id or getattr(getattr(message, "channel", None), "id", None) != source:
+        return
+    if bot.user is not None and getattr(message.author, "id", None) == bot.user.id:
+        return
+    parsed = _maint_parse(_maint_text(message))
+    if parsed is None:
+        return
+    week, lines, skip = parsed
+    if skip:
+        return  # nothing but COMPLETE notices
+    key = week + "|" + "|".join(sorted(" ".join(l.split()).lower() for l in lines))
+    async with _maint_lock:
+        seen = _maint_seen()
+        if key in seen:
+            return
+        _maint_remember(seen + [key])
+        channel = bot.get_channel(target_id)
+        if channel is None:
+            log.warning("Xbox maintenance: the channel %s was not found, so nothing was posted", target_id)
+            return
+        embed = _maint_embed(week, lines, getattr(message, "created_at", None) or _utcnow())
+        role_id = _maint_env_id("MAINT_PING_ROLE_ID") if lines else 0
+        try:
+            await asyncio.wait_for(channel.send(
+                content=f"<@&{role_id}>" if role_id else None, embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=[discord.Object(id=role_id)] if role_id else False, users=False, everyone=False),
+            ), _SEND_TIMEOUT)
+        except Exception:
+            log.exception("Xbox maintenance: could not post in channel %s", target_id)
+
+
+@bot.listen("on_message")
+async def maintenance_on_message(message: discord.Message):
+    try:
+        await _maint_handle(message)
+    except Exception:
+        log.exception("Xbox maintenance: could not read a message")
+
+
+@bot.listen("on_message_edit")
+async def maintenance_on_edit(before: discord.Message, after: discord.Message):
+    try:
+        await _maint_handle(after)
+    except Exception:
+        log.exception("Xbox maintenance: could not read an edited message")
+
+
+@bot.listen("on_ready")
+async def maintenance_ready():
+    log.info(
+        "Xbox maintenance: %s",
+        f"watching channel {_maint_env_id('MAINT_SOURCE_CHANNEL_ID')}, posting in {_maint_env_id('MAINT_TARGET_CHANNEL_ID')}"
+        if _maint_env_id("MAINT_SOURCE_CHANNEL_ID") and _maint_env_id("MAINT_TARGET_CHANNEL_ID")
+        else "off (MAINT_SOURCE_CHANNEL_ID and MAINT_TARGET_CHANNEL_ID are not both set)",
+    )
 
 
 # --------------------------------------------------------------------------
