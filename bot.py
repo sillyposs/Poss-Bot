@@ -2220,7 +2220,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
         ("Everyday", (
             "`/remind` -- Opens a box: pick a template (or Custom) and a time from 1 minute to 5 hours, and Poss Bot reads your "
             "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
-            "`/roll` -- Rolls a number from 1 to 100. The highest roll loses, and the footer shows who is losing so far.\n"
+            "`/roll` -- Rolls a number from 1 to 100. The lowest roll loses, and the footer shows who is losing so far.\n"
             "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
             "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
             "`/fixtures` -- Posts the next 7 days of Premier League fixtures.\n"
@@ -11386,13 +11386,20 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.24.0"
+BOT_VERSION = "1.24.1"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.24.1",
+        "31 Dec 2026",
+        [
+            "\U0001F3B2 **/roll** was backwards, and Poss is pissed. The LOWEST roll now loses, not the highest, and the footer now shows who is losing with the lowest number.",
+        ],
+    ),
     (
         "1.24.0",
         "30 Dec 2026",
         [
-            "\U0001F3B2 **/roll** \u2014 roll 1\u2013100 to settle a dispute. The highest roll loses, and the footer shows who is losing so far.",
+            "\U0001F3B2 **/roll** \u2014 roll 1\u2013100 to settle a dispute. The lowest roll loses, and the footer shows who is losing so far.",
         ],
     ),
     (
@@ -13291,11 +13298,11 @@ async def maintenance_command(interaction: discord.Interaction):
 
 
 # --------------------------------------------------------------------------
-# /roll: the guild's way of settling a dispute. 1-100, the highest roll loses.
+# /roll: the guild's way of settling a dispute. 1-100, the LOWEST roll loses.
 # --------------------------------------------------------------------------
 # Each channel keeps a short game in memory (nothing is written to /data, so there is nothing to clean up). The footer says who is
-# losing: the highest roll in that channel. The game is forgotten ROLL_GAME_MINUTES (60) after the channel's last roll, so the next
-# roll starts a fresh one. Someone who rolls again keeps their best (highest) roll, so re-rolling can't get them out of losing.
+# losing: the lowest roll in that channel. The game is forgotten ROLL_GAME_MINUTES (60) after the channel's last roll, so the next
+# roll starts a fresh one. Someone who rolls again keeps their worst (lowest) roll, so re-rolling can't get them out of losing.
 ROLL_COLOUR = 0x8446C4
 ROLL_GAME_MINUTES = 60
 _roll_games: Dict[int, dict] = {}
@@ -13312,7 +13319,7 @@ def _roll_forget_old(now: float) -> None:
 
 
 def _roll_footer(game: dict) -> str:
-    worst = max(best for _name, best in game["rolls"].values())
+    worst = min(best for _name, best in game["rolls"].values())
     names = [name for name, best in game["rolls"].values() if best == worst]
     if len(names) == 1:
         return f"{names[0]} is losing with {worst}"
@@ -13325,7 +13332,7 @@ def _roll_footer(game: dict) -> str:
     return f"{who} are tied for losing with {worst}"
 
 
-@bot.tree.command(name="roll", description="Roll 1-100. The highest roll loses.")
+@bot.tree.command(name="roll", description="Roll 1-100. The lowest roll loses.")
 @app_commands.guild_only()
 async def roll_command(interaction: discord.Interaction):
     number = secrets.randbelow(100) + 1
@@ -13336,7 +13343,7 @@ async def roll_command(interaction: discord.Interaction):
     game["last"] = now
     name = interaction.user.display_name
     previous = game["rolls"].get(interaction.user.id)
-    game["rolls"][interaction.user.id] = (name, max(number, previous[1]) if previous else number)
+    game["rolls"][interaction.user.id] = (name, min(number, previous[1]) if previous else number)
     embed = discord.Embed(description=f"{discord.utils.escape_markdown(name)} rolls **{number}** (1-100)", colour=ROLL_COLOUR)
     embed.set_footer(text=_roll_footer(game))
     await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
