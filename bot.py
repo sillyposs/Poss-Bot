@@ -2220,7 +2220,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
         ("Everyday", (
             "`/remind` -- Opens a box: pick a template (or Custom) and a time from 1 minute to 5 hours, and Poss Bot reads your "
             "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
-            "`/roll` -- Rolls a number from 1 to 100. The lowest roll loses, and the footer shows who is losing so far.\n"
+            "`/roll` -- Rolls a number from 1 to 100. The lowest roll loses, the highest wins. It lists everyone who has rolled and the footer shows who is losing. Only your first roll counts.\n"
             "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
             "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
             "`/fixtures` -- Posts the next 7 days of Premier League fixtures.\n"
@@ -11386,8 +11386,15 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.24.1"
+BOT_VERSION = "1.24.2"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.24.2",
+        "31 Dec 2026",
+        [
+            "\U0001F3B2 **/roll** now lists everyone who has rolled, highest first with a green chevron for the winner, and the footer still shows who is losing. Only your first roll counts, so no more rolling again to dodge a loss. A game is forgotten after 15 quiet minutes.",
+        ],
+    ),
     (
         "1.24.1",
         "31 Dec 2026",
@@ -13300,12 +13307,17 @@ async def maintenance_command(interaction: discord.Interaction):
 # --------------------------------------------------------------------------
 # /roll: the guild's way of settling a dispute. 1-100, the LOWEST roll loses.
 # --------------------------------------------------------------------------
-# Each channel keeps a short game in memory (nothing is written to /data, so there is nothing to clean up). The footer says who is
-# losing: the lowest roll in that channel. The game is forgotten ROLL_GAME_MINUTES (60) after the channel's last roll, so the next
-# roll starts a fresh one. Someone who rolls again keeps their worst (lowest) roll, so re-rolling can't get them out of losing.
+# Each channel keeps a short game in memory (nothing is written to /data, so there is nothing to clean up). The embed's title is the
+# roll, the small line under it lists everyone who has rolled (highest first, a green chevron on the winner) and the footer says who is
+# losing. Only a person's FIRST roll counts: rolling again is refused (the old "roll again until it's good" trick). The game is
+# forgotten ROLL_GAME_MINUTES (15) after the channel's last counted roll, so the next roll starts a fresh one.
 ROLL_COLOUR = 0x8446C4
-ROLL_GAME_MINUTES = 60
+ROLL_GAME_MINUTES = 15
+ROLL_LIST_MAX = 20  # names shown in the small line before "+N more"
 _roll_games: Dict[int, dict] = {}
+_roll_emoji: Dict[str, str] = {}  # {"up": "<:roll_up:123>"} once the green chevron emoji exists
+ROLL_EMOJI_NAME = "roll_up"
+ROLL_EMOJI_FALLBACK = "\U0001F7E2"  # a green circle, used until (or unless) the chevron emoji can be made
 
 
 def _roll_now() -> float:
@@ -13318,35 +13330,99 @@ def _roll_forget_old(now: float) -> None:
         del _roll_games[channel_id]
 
 
-def _roll_footer(game: dict) -> str:
-    worst = min(best for _name, best in game["rolls"].values())
-    names = [name for name, best in game["rolls"].values() if best == worst]
-    if len(names) == 1:
-        return f"{names[0]} is losing with {worst}"
+def _roll_chevron_png() -> Optional[bytes]:
+    """A small green upward chevron as a 128x128 PNG with a see-through background, or None if Pillow isn't installed."""
+    try:
+        import io
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    big = Image.new("RGBA", (512, 512), (0, 0, 0, 0))  # drawn large, then shrunk, so the edges are smooth
+    ImageDraw.Draw(big).polygon([(256, 100), (480, 324), (480, 414), (256, 190), (32, 414), (32, 324)], fill=(59, 165, 93, 255))
+    out = io.BytesIO()
+    big.resize((128, 128), Image.LANCZOS).save(out, format="PNG")
+    return out.getvalue()
+
+
+async def _roll_load_emoji() -> None:
+    """Finds the bot's green chevron emoji, making it the first time. Never raises; /roll uses a green circle if it can't."""
+    try:
+        for emoji in await bot.fetch_application_emojis():
+            if emoji.name == ROLL_EMOJI_NAME:
+                _roll_emoji["up"] = str(emoji)
+                return
+        image = await asyncio.to_thread(_roll_chevron_png)
+        if image is None:
+            return
+        _roll_emoji["up"] = str(await asyncio.wait_for(bot.create_application_emoji(name=ROLL_EMOJI_NAME, image=image), 30))
+    except Exception:
+        log.warning("/roll: could not load or create the chevron emoji; a green circle is used instead", exc_info=True)
+
+
+@bot.listen("on_ready")
+async def roll_on_ready():
+    await _roll_load_emoji()
+
+
+def _roll_names(names: List[str]) -> str:
+    """'Ann', 'Ann and Bob', 'Ann, Bob and Cat', 'Ann, Bob, Cat and 1 more'."""
     shown = names[:3]
     extra = len(names) - len(shown)
     if extra > 0:
-        who = ", ".join(shown) + f" and {extra} more"
-    else:
-        who = ", ".join(shown[:-1]) + " and " + shown[-1]
-    return f"{who} are tied for losing with {worst}"
+        return ", ".join(shown) + f" and {extra} more"
+    if len(shown) == 1:
+        return shown[0]
+    return ", ".join(shown[:-1]) + " and " + shown[-1]
 
 
-@bot.tree.command(name="roll", description="Roll 1-100. The lowest roll loses.")
+def _roll_footer(game: dict) -> str:
+    rolls = list(game["rolls"].values())
+    if len(rolls) < 2:
+        return "Waiting for someone else to roll"
+    worst = min(number for _name, number in rolls)
+    if worst == max(number for _name, number in rolls):
+        return f"Everyone is tied on {worst}"
+    names = [name for name, number in rolls if number == worst]
+    if len(names) == 1:
+        return f"\U0001F53B {names[0]} is losing with {worst}"
+    return f"\U0001F53B {_roll_names(names)} are tied for losing with {worst}"
+
+
+def _roll_list(game: dict) -> str:
+    """Everyone who has rolled, highest first, as one small line. The winner (or winners, if tied) get the green chevron."""
+    rows = sorted(game["rolls"].values(), key=lambda row: -row[1])  # a stable sort: ties stay in the order they rolled
+    best = rows[0][1]
+    mark = len(rows) > 1 and best != rows[-1][1]
+    parts = []
+    for name, number in rows[:ROLL_LIST_MAX]:
+        label = f"{discord.utils.escape_markdown(name)} {number}"
+        parts.append(f"{_roll_emoji.get('up', ROLL_EMOJI_FALLBACK)} {label}" if mark and number == best else label)
+    if len(rows) > ROLL_LIST_MAX:
+        parts.append(f"+{len(rows) - ROLL_LIST_MAX} more")
+    return "-# " + " \u00b7 ".join(parts)
+
+
+@bot.tree.command(name="roll", description="Roll 1-100. Shows who is losing (lowest) and winning (highest).")
 @app_commands.guild_only()
 async def roll_command(interaction: discord.Interaction):
-    number = secrets.randbelow(100) + 1
     now = _roll_now()
     _roll_forget_old(now)
     channel_id = interaction.channel_id or 0
+    name = interaction.user.display_name
+    none = discord.AllowedMentions.none()
+    game = _roll_games.get(channel_id)
+    previous = game["rolls"].get(interaction.user.id) if game else None
+    if previous is not None:  # already rolled in this game: refused, and it doesn't keep the game alive or use up a number
+        embed = discord.Embed(description=f"{discord.utils.escape_markdown(name)} already rolled **{previous[1]}**. No cheating!", colour=ROLL_COLOUR)
+        await interaction.response.send_message(embed=embed, allowed_mentions=none)
+        return
+    number = secrets.randbelow(100) + 1
     game = _roll_games.setdefault(channel_id, {"last": now, "rolls": {}})
     game["last"] = now
-    name = interaction.user.display_name
-    previous = game["rolls"].get(interaction.user.id)
-    game["rolls"][interaction.user.id] = (name, min(number, previous[1]) if previous else number)
-    embed = discord.Embed(description=f"{discord.utils.escape_markdown(name)} rolls **{number}** (1-100)", colour=ROLL_COLOUR)
+    game["rolls"][interaction.user.id] = (name, number)
+    embed = discord.Embed(title=f"{discord.utils.escape_markdown(name)} rolls {number}", description=_roll_list(game), colour=ROLL_COLOUR)
     embed.set_footer(text=_roll_footer(game))
-    await interaction.response.send_message(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.response.send_message(embed=embed, allowed_mentions=none)
 
 
 # --------------------------------------------------------------------------
