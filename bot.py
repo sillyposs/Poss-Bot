@@ -2220,7 +2220,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
         ("Everyday", (
             "`/remind` -- Opens a box: pick a template (or Custom) and a time from 1 minute to 5 hours, and Poss Bot reads your "
             "reminder out loud in your voice channel when the time is up (you must be in voice; Custom is up to 100 characters).\n"
-            "`/roll` -- Rolls a number from 1 to 100. The lowest roll loses, the highest wins. It lists everyone who has rolled and the footer shows who is losing. Only your first roll counts.\n"
+            "`/roll` -- Rolls a number from 1 to 100. The lowest roll loses, the highest wins. It lists everyone who has rolled and the footer shows who is losing. Only your first roll counts, and 15 quiet minutes after the last roll it posts the result.\n"
             "`/define` -- Looks up a word or phrase in the Merriam-Webster dictionary and shows its definitions.\n"
             "`/urban` -- Posts an Urban Dictionary definition for a word or phrase (if it's available).\n"
             "`/fixtures` -- Posts the next 7 days of Premier League fixtures.\n"
@@ -11386,8 +11386,15 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.24.2"
+BOT_VERSION = "1.24.3"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.24.3",
+        "31 Dec 2026",
+        [
+            "\U0001F3B2 **/roll** now posts the result when a game ends: 15 quiet minutes after the last roll it announces the winner and the loser, then starts fresh.",
+        ],
+    ),
     (
         "1.24.2",
         "31 Dec 2026",
@@ -13309,12 +13316,14 @@ async def maintenance_command(interaction: discord.Interaction):
 # --------------------------------------------------------------------------
 # Each channel keeps a short game in memory (nothing is written to /data, so there is nothing to clean up). The embed's title is the
 # roll, the small line under it lists everyone who has rolled (highest first, a green chevron on the winner) and the footer says who is
-# losing. Only a person's FIRST roll counts: rolling again is refused (the old "roll again until it's good" trick). The game is
-# forgotten ROLL_GAME_MINUTES (15) after the channel's last counted roll, so the next roll starts a fresh one.
+# losing. Only a person's FIRST roll counts: rolling again is refused (the old "roll again until it's good" trick). ROLL_GAME_MINUTES (15)
+# after the channel's last counted roll the game ends: a timer posts the result (winner and loser) in the channel and forgets the game.
+# If nobody is left to wait for it (a roll arrives just as the time is up), that roll ends the old game the same way first.
 ROLL_COLOUR = 0x8446C4
 ROLL_GAME_MINUTES = 15
 ROLL_LIST_MAX = 20  # names shown in the small line before "+N more"
 _roll_games: Dict[int, dict] = {}
+_roll_background: Set["asyncio.Task[None]"] = set()  # keeps the result-posting tasks alive until they finish
 _roll_emoji: Dict[str, str] = {}  # {"up": "<:roll_up:123>"} once the green chevron emoji exists
 ROLL_EMOJI_NAME = "roll_up"
 ROLL_EMOJI_FALLBACK = "\U0001F7E2"  # a green circle, used until (or unless) the chevron emoji can be made
@@ -13324,10 +13333,61 @@ def _roll_now() -> float:
     return time.monotonic()
 
 
-def _roll_forget_old(now: float) -> None:
-    """Drops every game whose last roll was more than ROLL_GAME_MINUTES ago (so memory never builds up)."""
-    for channel_id in [c for c, game in _roll_games.items() if now - game["last"] > ROLL_GAME_MINUTES * 60]:
+def _roll_end(channel_id: int, game: dict) -> bool:
+    """Forgets a game and stops its timer. False if it had already ended (so its result is only ever posted once)."""
+    if game.get("done"):
+        return False
+    game["done"] = True
+    if _roll_games.get(channel_id) is game:
         del _roll_games[channel_id]
+    task = game.get("task")
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+    return True
+
+
+def _roll_result_embed(rolls: List[Tuple[str, int]]) -> discord.Embed:
+    low = min(number for _name, number in rolls)
+    high = max(number for _name, number in rolls)
+    if low == high:
+        text = f"\U0001F91D It's a draw. Everyone rolled {low}."
+    else:
+        winners = [discord.utils.escape_markdown(name) for name, number in rolls if number == high]
+        losers = [discord.utils.escape_markdown(name) for name, number in rolls if number == low]
+        text = (
+            f"{_roll_emoji.get('up', ROLL_EMOJI_FALLBACK)} {'Winner' if len(winners) == 1 else 'Winners'}: {_roll_names(winners)} ({high})\n"
+            f"\U0001F53B {'Loser' if len(losers) == 1 else 'Losers'}: {_roll_names(losers)} ({low})"
+        )
+    embed = discord.Embed(title="\U0001F3B2 Roll results", description=f"{text}\n-# {len(rolls)} players rolled", colour=ROLL_COLOUR)
+    embed.set_footer(text="Use /roll to start a new game")
+    return embed
+
+
+async def _roll_announce(channel_id: int, game: dict) -> None:
+    """Posts the result of a finished game in its channel. A game with fewer than two rollers has no result. Never raises."""
+    try:
+        rolls = list(game["rolls"].values())
+        channel = game.get("channel") or bot.get_channel(channel_id)
+        if len(rolls) < 2 or channel is None:
+            return
+        await channel.send(embed=_roll_result_embed(rolls), allowed_mentions=discord.AllowedMentions.none())
+    except Exception:
+        log.warning("/roll: could not post the result in channel %s", channel_id, exc_info=True)
+
+
+async def _roll_timer(channel_id: int, game: dict) -> None:
+    await asyncio.sleep(ROLL_GAME_MINUTES * 60)
+    if _roll_end(channel_id, game):
+        await _roll_announce(channel_id, game)
+
+
+def _roll_end_old(now: float) -> None:
+    """Ends every game whose last roll was more than ROLL_GAME_MINUTES ago (normally its timer already did). Needs a running loop."""
+    for channel_id, game in [(c, g) for c, g in _roll_games.items() if now - g["last"] > ROLL_GAME_MINUTES * 60]:
+        if _roll_end(channel_id, game):
+            task = asyncio.create_task(_roll_announce(channel_id, game))
+            _roll_background.add(task)
+            task.add_done_callback(_roll_background.discard)
 
 
 def _roll_chevron_png() -> Optional[bytes]:
@@ -13406,7 +13466,7 @@ def _roll_list(game: dict) -> str:
 @app_commands.guild_only()
 async def roll_command(interaction: discord.Interaction):
     now = _roll_now()
-    _roll_forget_old(now)
+    _roll_end_old(now)
     channel_id = interaction.channel_id or 0
     name = interaction.user.display_name
     none = discord.AllowedMentions.none()
@@ -13417,9 +13477,12 @@ async def roll_command(interaction: discord.Interaction):
         await interaction.response.send_message(embed=embed, allowed_mentions=none)
         return
     number = secrets.randbelow(100) + 1
-    game = _roll_games.setdefault(channel_id, {"last": now, "rolls": {}})
+    game = _roll_games.setdefault(channel_id, {"last": now, "rolls": {}, "channel": interaction.channel, "task": None, "done": False})
     game["last"] = now
     game["rolls"][interaction.user.id] = (name, number)
+    if game["task"] is not None:
+        game["task"].cancel()
+    game["task"] = asyncio.create_task(_roll_timer(channel_id, game))  # (re)starts the countdown to the result
     embed = discord.Embed(title=f"{discord.utils.escape_markdown(name)} rolls {number}", description=_roll_list(game), colour=ROLL_COLOUR)
     embed.set_footer(text=_roll_footer(game))
     await interaction.response.send_message(embed=embed, allowed_mentions=none)
