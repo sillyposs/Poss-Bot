@@ -13530,6 +13530,7 @@ def _addons_embed(guild: Any) -> discord.Embed:
         if must:
             lines.append("-# A must have for everyone in the main group.")
             lines.append("")
+            lines.append("### Other recommended addons")
     embed = discord.Embed(title="Suggested Addons for Group", url=ADDONS_TITLE_URL, description="\n".join(lines), colour=ADDONS_COLOUR)
     icon = getattr(guild, "icon", None)
     embed.set_author(name=getattr(guild, "name", None) or "The Kings Legion", icon_url=icon.url if icon else None)
