@@ -13511,12 +13511,12 @@ ADDONS: List[Tuple[str, str, str]] = [  # (name to type in game, link, short des
     ("PvP UA!", _ESO_MODS + "a453b6d3-5eb9-42cb-812d-605c297e8e87/PvP_UA_", "Tells you when something is under attack in Cyrodiil"),
     ("Fancy Action Bar+", _ESO_MODS + "922792c1-1d90-4415-ada5-c356757e857f/Fancy_Action_Bar_", "A configurable action bar replacement"),
     ("Stay Mounted", _ESO_MODS + "38c45fe7-8274-43a2-9eaa-570253d23fdb/Stay_Mounted", "Doesn't dismount you when your controller button interacts with a node"),
-    ("Auto Lua Memory Cleaner", _ESO_MODS + "9926b8d4-d4ca-4215-8790-013c0b1630c0/AUTO_LUA_MEMORY_CLEANER", "Cleans memory in the background to prevent crashing"),
+    ("AUTO LUA MEMORY CLEANER", _ESO_MODS + "9926b8d4-d4ca-4215-8790-013c0b1630c0/AUTO_LUA_MEMORY_CLEANER", "Cleans memory in the background to prevent crashing"),
     ("Cyrodiil Alerts", _ESO_MODS + "37bd7159-8611-4d29-8767-08434d4fe209/Cyrodiil_Alerts", "Cyrodiil-related notifications"),
     ("More Camera Sensitivity", _ESO_MODS + "c12b4c6f-c657-4d0b-ac4e-77374335877c/More_Camera_Sensitivity", "Camera sensitivity beyond the base game maximum"),
     ("No More Errors", _ESO_MODS + "91c0799a-d1f2-46e3-9ef6-2c470d6869f6/No_More_Errors", "Suppresses all UI errors"),
     ("PvPCooldownTracker", _ESO_MODS + "b3a44425-48ff-494d-bbfe-64c8be868720/PvPCooldownTracker", "Tracks set cooldowns"),
-    ("Votan's Minimap", _ESO_MODS + "afe5bbbc-a2e0-48de-965a-29eff222393f/Votan__39_s_Minimap", "Adds a minimap to your HUD"),
+    ("Voltan's Minimap", _ESO_MODS + "afe5bbbc-a2e0-48de-965a-29eff222393f/Votan__39_s_Minimap", "Adds a minimap to your HUD"),
 ]
 _addons_cooldown: Dict[int, float] = {}
 
