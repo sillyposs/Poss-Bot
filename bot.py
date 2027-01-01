@@ -2232,6 +2232,7 @@ def _commands_pages(interaction: Any) -> List[Tuple[str, str]]:
             "for the whole server -- no exceptions.\n"
             "`/roster` -- A short guide to using the roster and signing up for a group. Anyone can use it.\n"
             "`/maintenance` -- Shows this week's Xbox maintenance schedule, and whether it is in progress or complete.\n"
+            "`/addons` -- Lists the addons we suggest for players, with the name to search for in game and a link to each.\n"
             + _esom_commands_line(interaction)
         ).rstrip("\n")),
         ("Members and roles", (
@@ -11386,8 +11387,15 @@ async def _remind_commands_followup(interaction: discord.Interaction) -> None:
 # entry is posted. If several versions were skipped, all the entries since the last announced one are posted together.
 # --------------------------------------------------------------------------
 
-BOT_VERSION = "1.24.3"
+BOT_VERSION = "1.25.0"
 BOT_CHANGELOG: List[Tuple[str, str, List[str]]] = [  # newest first: (version, date, what changed)
+    (
+        "1.25.0",
+        "1 Jan 2027",
+        [
+            "\U0001F9E9 **/addons** \u2014 lists the addons we suggest for players, with the name to search for in game and a link to each one. Artaeum Group Tool is a must have for everyone in the main group.",
+        ],
+    ),
     (
         "1.24.3",
         "31 Dec 2026",
@@ -13486,6 +13494,60 @@ async def roll_command(interaction: discord.Interaction):
     embed = discord.Embed(title=f"{discord.utils.escape_markdown(name)} rolls {number}", description=_roll_list(game), colour=ROLL_COLOUR)
     embed.set_footer(text=_roll_footer(game))
     await interaction.response.send_message(embed=embed, allowed_mentions=none)
+
+
+# --------------------------------------------------------------------------
+# /addons: the addons the guild suggests for players. Anyone can use it; it posts publicly, in the channel where it is used.
+# --------------------------------------------------------------------------
+# The bold name is exactly what is typed into the addon search in game on Xbox; the link goes to the addon's page on Bethesda's mod site.
+# Artaeum Group Tool is a must have for everyone in the main group, so it comes first with a star and a note.
+ADDONS_TITLE_URL = "https://mods.bethesda.net/en/"
+ADDONS_COLOUR = 0x8446C4
+ADDONS_COOLDOWN = 10  # seconds between uses for one person
+_ESO_MODS = "https://mods.bethesda.net/en/elderscrollsonline/details/"
+ADDONS_MUST_HAVE = "Artaeum Group Tool"
+ADDONS: List[Tuple[str, str, str]] = [  # (name to type in game, link, short description)
+    ("Artaeum Group Tool", _ESO_MODS + "dc653131-c684-4f94-b875-35a29506436b/Artaeum_Group_Tool", "Shows group ultimate status and more"),
+    ("PvP UA!", _ESO_MODS + "a453b6d3-5eb9-42cb-812d-605c297e8e87/PvP_UA_", "Tells you when something is under attack in Cyrodiil"),
+    ("Fancy Action Bar+", _ESO_MODS + "922792c1-1d90-4415-ada5-c356757e857f/Fancy_Action_Bar_", "A configurable action bar replacement"),
+    ("Stay Mounted", _ESO_MODS + "38c45fe7-8274-43a2-9eaa-570253d23fdb/Stay_Mounted", "Doesn't dismount you when your controller button interacts with a node"),
+    ("Auto Lua Memory Cleaner", _ESO_MODS + "9926b8d4-d4ca-4215-8790-013c0b1630c0/AUTO_LUA_MEMORY_CLEANER", "Cleans memory in the background to prevent crashing"),
+    ("Cyrodiil Alerts", _ESO_MODS + "37bd7159-8611-4d29-8767-08434d4fe209/Cyrodiil_Alerts", "Cyrodiil-related notifications"),
+    ("More Camera Sensitivity", _ESO_MODS + "c12b4c6f-c657-4d0b-ac4e-77374335877c/More_Camera_Sensitivity", "Camera sensitivity beyond the base game maximum"),
+    ("No More Errors", _ESO_MODS + "91c0799a-d1f2-46e3-9ef6-2c470d6869f6/No_More_Errors", "Suppresses all UI errors"),
+    ("PvPCooldownTracker", _ESO_MODS + "b3a44425-48ff-494d-bbfe-64c8be868720/PvPCooldownTracker", "Tracks set cooldowns"),
+    ("Votan's Minimap", _ESO_MODS + "afe5bbbc-a2e0-48de-965a-29eff222393f/Votan__39_s_Minimap", "Adds a minimap to your HUD"),
+]
+_addons_cooldown: Dict[int, float] = {}
+
+
+def _addons_embed(guild: Any) -> discord.Embed:
+    lines = ["Type the **bold name** into the addon search in game.", ""]
+    for name, url, text in ADDONS:
+        must = name == ADDONS_MUST_HAVE
+        star = "\u2B50 " if must else ""  # (kept out of the f-string: Python 3.11 doesn't allow a backslash inside one)
+        lines.append(f"{star}**{name}** ([link]({url})) \u2014 {text}")
+        if must:
+            lines.append("-# A must have for everyone in the main group.")
+            lines.append("")
+    embed = discord.Embed(title="Suggested Addons for Group", url=ADDONS_TITLE_URL, description="\n".join(lines), colour=ADDONS_COLOUR)
+    icon = getattr(guild, "icon", None)
+    embed.set_author(name=getattr(guild, "name", None) or "The Kings Legion", icon_url=icon.url if icon else None)
+    embed.set_footer(text="Use /addons to show this list anytime")
+    return embed
+
+
+@bot.tree.command(name="addons", description="Shows the addons we suggest for players, with links.")
+@app_commands.guild_only()
+async def addons_command(interaction: discord.Interaction):
+    none = discord.AllowedMentions.none()
+    now = time.monotonic()
+    wait = ADDONS_COOLDOWN - (now - _addons_cooldown.get(interaction.user.id, -1e9))
+    if wait > 0:
+        await interaction.response.send_message(f"Please wait {int(wait) + 1} more second(s).", ephemeral=True, allowed_mentions=none)
+        return
+    _addons_cooldown[interaction.user.id] = now
+    await interaction.response.send_message(embed=_addons_embed(interaction.guild), allowed_mentions=none)
 
 
 # --------------------------------------------------------------------------
